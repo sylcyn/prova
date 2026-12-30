@@ -17,7 +17,8 @@ pub struct Config {
     pub seed: u64,
     /// Maximum shrink attempts after a failing case is found.
     pub max_shrink_steps: usize,
-    /// Maximum domain size eligible for automatic exhaustive checking in [`check`].
+    /// Maximum domain size eligible for automatic exhaustive checking in [`check`]. Tuples are sampled
+    /// above 1,024 values, whatever this says.
     pub exhaustive_limit: usize,
     /// Maximum choices one tape may draw.
     pub max_choices: usize,
@@ -85,9 +86,13 @@ pub struct Pass {
 /// Minimal reproducible failure returned by [`check`], [`check_tape`], or [`check_fault_points`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
-    /// Seed that triggered the failure (`0` for exhaustive or fault-sweep runs).
+    /// Seed of the failing case for [`Tape::random`], before it was shrunk (`0` for exhaustive or
+    /// fault-sweep runs). It is not the one in [`Config`].
     pub seed: u64,
     /// Minimal choice tape reproducing the failure (replay with [`Tape::replay`]).
+    ///
+    /// If [`check`] tried every value, it is the position of the failing one in
+    /// [`Checkable::exhaustive`] instead, and does not replay.
     pub choices: Vec<u64>,
     /// Number of cases evaluated before failing.
     pub cases_run: usize,
@@ -143,6 +148,14 @@ pub fn check<T: Checkable>(
             && all.len() <= config.exhaustive_limit
         {
             let total = all.len();
+            if total == 0 {
+                return Err(Failure {
+                    seed: 0,
+                    choices: Vec::new(),
+                    cases_run: 0,
+                    message: NOTHING.to_owned(),
+                });
+            }
             for (idx, value) in all.into_iter().enumerate() {
                 if let Err(message) = caught(|| prop(value)) {
                     return Err(Failure {
@@ -183,7 +196,8 @@ fn run_cases(
             Err(first) => {
                 let choices =
                     shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
-                        caught(|| prop(candidate)).is_err()
+                        caught(|| prop(candidate))
+                            .is_err_and(|message| candidate.still_fails(&first, &message))
                     });
                 let mut replay = Tape::replay(choices.clone());
                 let message = caught(|| prop(&mut replay)).err().unwrap_or(first);

@@ -84,30 +84,49 @@ fn run_once<S: Stateful>(
     tape: &mut Tape,
 ) -> Result<usize, (Vec<S::Action>, String)> {
     let (mut sut, mut reference) = caught(|| suite.init()).map_err(|msg| (Vec::new(), msg))?;
-    if let Err(msg) = caught(|| suite.check_invariant(&sut, &reference)) {
-        return Err((Vec::new(), msg));
+    let mut applied = Vec::new();
+    let result = run_steps(
+        suite,
+        max_steps,
+        tape,
+        &mut sut,
+        &mut reference,
+        &mut applied,
+    );
+    // Dropping them can find a problem too.
+    let dropped = caught(|| {
+        drop((sut, reference));
+        Ok(())
+    });
+    match result.and(dropped) {
+        Ok(()) => Ok(applied.len()),
+        Err(message) => Err((applied, message)),
     }
+}
+
+fn run_steps<S: Stateful>(
+    suite: &S,
+    max_steps: usize,
+    tape: &mut Tape,
+    sut: &mut S::Sut,
+    reference: &mut S::Reference,
+    applied: &mut Vec<S::Action>,
+) -> Result<(), String> {
+    caught(|| suite.check_invariant(sut, reference))?;
     let max_u64 = u64::try_from(max_steps).unwrap_or(u64::MAX);
     let Some(step_count) = tape.draw_u64(max_u64).and_then(|n| usize::try_from(n).ok()) else {
-        return Ok(0);
+        return Ok(());
     };
 
-    let mut applied = Vec::with_capacity(step_count);
     for _ in 0..step_count {
-        let action = match caught(|| Ok(suite.draw_action(&reference, tape))) {
-            Ok(Some(action)) => action,
-            Ok(None) => break,
-            Err(msg) => return Err((applied, msg)),
+        let Some(action) = caught(|| Ok(suite.draw_action(reference, tape)))? else {
+            break;
         };
         applied.push(action.clone());
-        if let Err(msg) = caught(|| suite.step(&mut sut, &mut reference, &action)) {
-            return Err((applied, msg));
-        }
-        if let Err(msg) = caught(|| suite.check_invariant(&sut, &reference)) {
-            return Err((applied, msg));
-        }
+        caught(|| suite.step(sut, reference, &action))?;
+        caught(|| suite.check_invariant(sut, reference))?;
     }
-    Ok(applied.len())
+    Ok(())
 }
 
 /// Runs `config.cases` randomized action sequences of up to `max_steps` actions against `suite`,
@@ -154,7 +173,9 @@ pub fn check_stateful<S: Stateful>(
             if let Err((initial_actions, initial_msg)) = result {
                 let shrunk =
                     shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
-                        run_once(suite, max_steps, candidate).is_err()
+                        run_once(suite, max_steps, candidate).is_err_and(|(_, message)| {
+                            candidate.still_fails(&initial_msg, &message)
+                        })
                     });
                 let mut replay = Tape::replay(shrunk.clone());
                 let (actions, message) = run_once(suite, max_steps, &mut replay)

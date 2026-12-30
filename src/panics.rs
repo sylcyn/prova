@@ -28,15 +28,29 @@ pub fn caught<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
                     || format!("panicked: {text}"),
                     |place| format!("panicked at {place}: {text}"),
                 );
-                TEXT.set(Some(text));
+                // A second panic before the first was caught usually ends the program.
+                if let Some(first) = TEXT.replace(Some(text)) {
+                    eprintln!("{first}");
+                    usual(info);
+                }
             }));
         });
     }
     TEXT.set(None);
+    if DEPTH.get() == 0 {
+        // Left over from a panic that the last case caught itself.
+        TEXT.take();
+    }
     DEPTH.set(DEPTH.get() + 1);
     let result = catch_unwind(AssertUnwindSafe(f));
     DEPTH.set(DEPTH.get() - 1);
-    result.unwrap_or_else(|_| Err(TEXT.take().unwrap_or_else(|| "panicked".to_owned())))
+    result.unwrap_or_else(|payload| {
+        // Without a place, if someone else has replaced the hook.
+        let text = payload.downcast_ref::<&str>().copied();
+        let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        let text = text.map_or_else(|| "panicked".to_owned(), |text| format!("panicked: {text}"));
+        Err(TEXT.take().unwrap_or(text))
+    })
 }
 
 /// Kani reports panics itself.

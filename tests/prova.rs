@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use prova::{
-    Checkable, Clock, Config, Entropy, Faults, Fs, Model, RealEnv, SimEnv, Stateful, Tape, check,
-    check_enum, check_fault_points, check_stateful, check_tape, ensure, explore, scoped,
+    Checkable, Clock, Config, Entropy, Faults, Fs, Model, RealEnv, Rng64, SimEnv, Stateful, Tape,
+    check, check_enum, check_fault_points, check_stateful, check_tape, ensure, explore, scoped,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,5 +712,305 @@ fn a_check_that_checked_nothing_does_not_pass() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     assert_eq!(pass.cases_run, reached);
     assert!((1..200).contains(&reached), "{reached}");
+    Ok(())
+}
+
+/// What a crash can leave of `paths` after `run`, on every tape that matters.
+fn after_crash(paths: &[&str], run: impl Fn(&SimEnv) -> std::io::Result<()>) -> CrashStates {
+    let mut found = BTreeSet::new();
+    // Three choices of at most 3 for each of up to four changes.
+    for number in 0..4_u64.pow(6) {
+        let env = SimEnv::seeded(1);
+        assert!(run(&env).is_ok());
+        let tape = (0..6).map(|at| number / 4_u64.pow(at) % 4).collect();
+        env.fs().crash_with_tape(&mut Tape::replay(tape));
+        found.insert(paths.iter().map(|path| env.read(path).ok()).collect());
+    }
+    found
+}
+
+type CrashStates = BTreeSet<Vec<Option<Vec<u8>>>>;
+
+fn left(bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
+    vec![Some(bytes.to_vec())]
+}
+
+#[test]
+fn a_crash_can_leave_whatever_a_disk_can() {
+    // The old name still leads to the file that was being changed.
+    let renamed = after_crash(&["a"], |fs| {
+        fs.write_atomic("a", b"old")?;
+        fs.write("a", b"new")?;
+        fs.rename("a", "b")
+    });
+    let replaced = after_crash(&["a"], |fs| {
+        fs.write_atomic("a", b"old")?;
+        fs.write("a", b"new")?;
+        fs.write_atomic("tmp", b"next")?;
+        fs.rename("tmp", "a")
+    });
+    let removed = after_crash(&["a"], |fs| {
+        fs.write_atomic("a", b"old")?;
+        fs.write("a", b"new")?;
+        fs.remove("a")
+    });
+    for states in [&renamed, &replaced, &removed] {
+        for bytes in [&b"old"[..], b"ne", b"new"] {
+            assert!(states.contains(&left(bytes)), "{bytes:?} in {states:?}");
+        }
+    }
+    assert!(replaced.contains(&left(b"next")) && !replaced.contains(&vec![None]));
+
+    let recreated = after_crash(&["a"], |fs| {
+        fs.write_atomic("a", b"old")?;
+        fs.remove("a")?;
+        fs.write("a", b"new")
+    });
+    assert!(recreated.contains(&vec![None]) && recreated.contains(&left(b"old")));
+    let twice = after_crash(&["a"], |fs| {
+        fs.write("a", b"one")?;
+        fs.write("a", b"two")
+    });
+    assert!(twice.contains(&left(b"one")) && twice.contains(&left(b"tw")));
+
+    // A synced file is somewhere, and only in one place.
+    let moved = after_crash(&["a", "b", "c"], |fs| {
+        fs.write_atomic("a", b"x")?;
+        fs.rename("a", "b")?;
+        fs.rename("b", "c")
+    });
+    let once = |state: &Vec<Option<Vec<u8>>>| state.iter().flatten().count() == 1;
+    assert!(moved.len() == 3 && moved.iter().all(once), "{moved:?}");
+
+    // After syncing only the new name, the old one may be left, with the bytes from then.
+    let halfway = after_crash(&["a", "b"], |fs| {
+        fs.write_atomic("a", b"x")?;
+        fs.rename("a", "b")?;
+        fs.sync_file("b")?;
+        fs.write_atomic("b", b"y")
+    });
+    let old = |bytes: Option<&[u8]>| vec![bytes.map(<[u8]>::to_vec), Some(b"y".to_vec())];
+    assert_eq!(halfway, BTreeSet::from([old(None), old(Some(b"x"))]));
+
+    // Whatever was synced stays.
+    let synced = after_crash(&["a", "b"], |fs| {
+        fs.write("tmp", b"x")?;
+        fs.rename("tmp", "a")?;
+        fs.write("b", b"y")?;
+        fs.sync_file("a")?;
+        fs.write("b", b"z")?;
+        fs.sync_all()
+    });
+    let all = vec![Some(b"x".to_vec()), Some(b"z".to_vec())];
+    assert_eq!(synced, BTreeSet::from([all]));
+}
+
+#[test]
+fn the_simulated_files_behave_like_real_ones() -> Result<(), String> {
+    fn run(fs: &impl Fs, dir: &str) -> Result<Vec<String>, String> {
+        let at = |name: &str| format!("{dir}/{name}");
+        let mut seen = Vec::new();
+        let mut see = |what: &str, result: std::io::Result<Vec<String>>| {
+            let names = result.map(|paths| {
+                let names = paths.iter().map(|path| path.rsplit('/').next());
+                names
+                    .map(|name| name.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            });
+            seen.push(format!("{what}: {:?}", names.map_err(|_| "error")));
+        };
+        let none = |result: std::io::Result<()>| result.map(|()| Vec::new());
+        see("missing folder", fs.list_dir(&at("data")));
+        see("write", none(fs.write(&at("data/b"), b"b")));
+        see(
+            "write below",
+            none(fs.write_atomic(&at("data/deep/c"), b"c")),
+        );
+        see("write", none(fs.write(&at("data/a"), b"a")));
+        see("list", fs.list_dir(&at("data")));
+        see("list a file", fs.list_dir(&at("data/a")));
+        see("write to a folder", none(fs.write(&at("data/deep"), b"")));
+        see("write below a file", none(fs.write(&at("data/a/x"), b"")));
+        see("rename", none(fs.rename(&at("data/a"), &at("new/a"))));
+        see(
+            "rename nothing",
+            none(fs.rename(&at("data/a"), &at("other/a"))),
+        );
+        see("nothing was created", fs.list_dir(&at("other")));
+        see("list", fs.list_dir(&at("new")));
+        see("remove", none(fs.remove(&at("new/a"))));
+        see("remove nothing", none(fs.remove(&at("new/a"))));
+        see("empty folder", fs.list_dir(&at("new")));
+        let exists =
+            ["new", "data/deep", "data/deep/c", "data/a", "other"].map(|p| fs.exists(&at(p)));
+        fs.sync_all().map_err(|e| e.to_string())?;
+        seen.push(format!("{exists:?}"));
+        Ok(seen)
+    }
+    let folder = std::env::temp_dir().join(format!("prova-same-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&folder));
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let real = run(&RealEnv, &folder.to_string_lossy());
+    drop(std::fs::remove_dir_all(&folder));
+    assert_eq!(run(&SimEnv::seeded(1), "folder")?, real?);
+    Ok(())
+}
+
+#[test]
+fn a_failed_write_can_destroy_the_old_contents() -> Result<(), String> {
+    let env = SimEnv::seeded(1);
+    env.write_atomic("a", b"old").map_err(|e| e.to_string())?;
+    env.fs().add_fail_op(env.fs().op_count());
+    assert!(env.write("a", b"new").is_err());
+    assert_eq!(env.read("a").ok().as_deref(), Some(&b""[..]));
+    env.fs().add_fail_op(env.fs().op_count());
+    assert!(env.write_atomic("a", b"new").is_err());
+    env.fs().crash();
+    assert_eq!(env.read("a").ok().as_deref(), Some(&b"old"[..]));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_atomic_write_keeps_the_permissions() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("prova-mode-{}", std::process::id()));
+    let path = dir.join("secret");
+    let name = path.to_string_lossy();
+    RealEnv.write_atomic(&name, b"one")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    RealEnv.write_atomic(&name, b"two")?;
+    let mode = std::fs::metadata(&path)?.permissions().mode();
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!(mode & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn shrinking_does_not_hide_the_failure_behind_a_tape_that_is_too_short() -> Result<(), String> {
+    let sum = |a: u64, b: u64| {
+        ensure!(a + b < 150, "the sum of {a} and {b} is too large");
+        Ok(())
+    };
+    let words = check_tape(Config::default(), |tape| {
+        let a = tape.draw_u64(100).ok_or("the tape is empty")?;
+        sum(a, tape.draw_u64(100).ok_or("the tape is empty")?)
+    });
+    #[allow(clippy::unwrap_used)]
+    let panics = check_tape(Config::default(), |tape| {
+        let a = tape.draw_u64(100).unwrap();
+        sum(a, tape.draw_u64(100).unwrap())
+    });
+    for result in [words, panics] {
+        let failure = result.err().ok_or("expected a failure")?;
+        assert_eq!(failure.choices.len(), 2, "{failure}");
+        assert_eq!(failure.choices.iter().sum::<u64>(), 150, "{failure}");
+        assert!(failure.message.contains("the sum of"));
+    }
+
+    // A run may still end where its tape does, which is what makes it short.
+    let steps = check_tape(Config::default(), |tape| {
+        let mut sum = 0;
+        for _ in 0..70 {
+            sum += tape.draw_u64(9).unwrap_or(0);
+        }
+        ensure!(sum < 18, "reached {sum}");
+        Ok(())
+    });
+    let choices = steps.err().ok_or("expected a failure")?.choices;
+    assert!(choices.len() < 7, "{choices:?}");
+    Ok(())
+}
+
+#[test]
+fn a_property_that_changes_its_mind_does_not_break_shrinking() {
+    for seed in 0..200 {
+        let mut mood = Rng64::seeded(seed);
+        drop(check_tape(Config::default().seed(seed), |tape| {
+            for _ in 0..4 {
+                let large = tape.draw_u64(1_000).unwrap_or(0) > 100;
+                ensure!(!large || mood.range_inclusive(2) > 0, "sometimes");
+            }
+            Ok(())
+        }));
+    }
+}
+
+struct Nothing;
+
+impl Checkable for Nothing {
+    fn from_tape(_tape: &mut Tape) -> Option<Self> {
+        None
+    }
+
+    fn exhaustive() -> Option<Vec<Self>> {
+        Some(Vec::new())
+    }
+}
+
+impl Model for Nothing {
+    type State = u8;
+    type Action = ();
+
+    fn init(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn actions(&self, _state: &u8) -> Vec<()> {
+        Vec::new()
+    }
+
+    fn step(&self, state: &u8, (): &()) -> u8 {
+        *state
+    }
+
+    fn invariant(&self, _state: &u8) -> Result<(), String> {
+        Err("never reached".to_owned())
+    }
+}
+
+#[test]
+fn an_empty_domain_does_not_pass() {
+    assert!(check(Config::default(), |_: Nothing| Ok(())).is_err());
+    assert!(explore(&Nothing, 10).is_ok_and(|report| report.truncated));
+}
+
+struct Leaky;
+
+struct Leak(u8);
+
+impl Drop for Leak {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking() || self.0 < 2, "leaked");
+    }
+}
+
+impl Stateful for Leaky {
+    type Sut = Leak;
+    type Reference = ();
+    type Action = bool;
+
+    fn init(&self) -> Result<(Leak, ()), String> {
+        Ok((Leak(0), ()))
+    }
+
+    fn draw_action(&self, _reference: &(), tape: &mut Tape) -> Option<bool> {
+        tape.draw_bool()
+    }
+
+    fn step(&self, sut: &mut Leak, _reference: &mut (), up: &bool) -> Result<(), String> {
+        sut.0 = sut.0.saturating_add(u8::from(*up));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_panic_while_dropping_keeps_the_actions() -> Result<(), String> {
+    // The largest number of steps must not be allocated at once.
+    let failure = check_stateful(Config::default(), usize::MAX, &Leaky)
+        .err()
+        .ok_or("expected a failure")?;
+    assert_eq!(failure.actions, [true, true]);
+    assert!(failure.message.ends_with("leaked"), "{failure}");
     Ok(())
 }

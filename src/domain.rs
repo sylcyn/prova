@@ -216,6 +216,7 @@ impl<K: Checkable + Ord, V: Checkable> Checkable for BTreeMap<K, V> {
     }
 }
 
+/// Only printable ASCII, up to 32 characters. Draw others from a [`Tape`].
 impl Checkable for String {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
         tape.draw_ascii(DEFAULT_MAX_LEN)

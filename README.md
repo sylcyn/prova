@@ -91,7 +91,8 @@ check(Config::default(), |xs: Vec<u16>| {
 
 Small finite domains (`bool`, `u8`, `i8`, `Option<bool>`, enums via `check_enum!`, ...) are checked
 exhaustively. Larger domains use a seeded choice tape and shrink any failure to a minimal
-reproducible choice sequence. A check that never got to check anything fails instead of passing.
+reproducible choice sequence. Tuples are sampled above 1,024 values. A check that never got to check
+anything fails instead of passing.
 
 For stateful protocols and crash recovery, implement `Model` and call `explore(&model, max_states)`
 for breadth-first shortest traces, or implement `Stateful` and call `check_stateful` to shrink

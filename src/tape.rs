@@ -6,7 +6,8 @@
 
 /// Deterministic 64-bit pseudorandom number generator (`SplitMix64`).
 ///
-/// Portable and stable across targets and compiler versions.
+/// Portable and stable across targets and compiler versions. Anyone can work out what comes next, so never
+/// use it for keys, tokens or other secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rng64 {
     state: u64,
@@ -99,6 +100,8 @@ pub struct Tape {
     source: Source,
     recorded: Vec<u64>,
     max_choices: usize,
+    /// Whether a draw got nothing because a replayed tape was too short.
+    ran_out: bool,
 }
 
 impl Tape {
@@ -111,6 +114,7 @@ impl Tape {
             source: Source::Random(Rng64::seeded(seed)),
             recorded: Vec::new(),
             max_choices: Self::DEFAULT_MAX_CHOICES,
+            ran_out: false,
         }
     }
 
@@ -121,6 +125,7 @@ impl Tape {
             source: Source::Replay { choices, cursor: 0 },
             recorded: Vec::with_capacity(len),
             max_choices: len.max(Self::DEFAULT_MAX_CHOICES),
+            ran_out: false,
         }
     }
 
@@ -131,6 +136,7 @@ impl Tape {
             source: Source::Symbolic,
             recorded: Vec::new(),
             max_choices: Self::DEFAULT_MAX_CHOICES,
+            ran_out: false,
         }
     }
 
@@ -149,7 +155,10 @@ impl Tape {
         let value = match &mut self.source {
             Source::Random(rng) => rng.draw_biased(max),
             Source::Replay { choices, cursor } => {
-                let raw = *choices.get(*cursor)?;
+                let Some(&raw) = choices.get(*cursor) else {
+                    self.ran_out = true;
+                    return None;
+                };
                 *cursor += 1;
                 raw.min(max)
             }
@@ -218,6 +227,18 @@ impl Tape {
             out.push(char::from(code));
         }
         Some(out)
+    }
+
+    /// Whether `now`, which this tape led to, is the same failure as `first`. Without this check, a case
+    /// that fails because its tape is too short would hide the failure that is being shrunk.
+    #[cfg(not(kani))]
+    pub(crate) fn still_fails(&self, first: &str, now: &str) -> bool {
+        // The same place for a panic, and otherwise the same words, whatever numbers are in them.
+        let kind = |message: &str| match message.split_once(": ") {
+            Some((place, _)) if place.starts_with("panicked at ") => place.to_owned(),
+            _ => message.replace(|c: char| c.is_ascii_digit(), ""),
+        };
+        !self.ran_out || kind(first) == kind(now)
     }
 
     /// Returns the choices drawn so far.
@@ -304,7 +325,8 @@ pub fn shrink_choices(
                 } else {
                     let mut low = 0u64;
                     let mut high = current;
-                    while low + 1 < high && steps < max_steps {
+                    // A property that is not deterministic can leave a shorter tape.
+                    while low + 1 < high && pos < best.len() && steps < max_steps {
                         let mid = low + (high - low) / 2;
                         let mut candidate = best.clone();
                         candidate[pos] = mid;

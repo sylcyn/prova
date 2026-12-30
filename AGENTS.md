@@ -59,7 +59,8 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 - Prefer explicit capabilities (`env: &(impl Clock + Fs)`) over `scoped::provide` for new code.
 - Keep `Config::seed` fixed in tests so failures reproduce identically across machines and runs.
 - When `check` or `check_stateful` fails, save the shrunk `choices` vector as a targeted regression
-  test with `Tape::replay`.
+  test with `Tape::replay`. If `check` tried every value, as for `u8` or a small enum, test the failing
+  value itself instead.
 
 ```rust
 let pass = check_tape(Config::default().cases(200).seed(11), |tape| {

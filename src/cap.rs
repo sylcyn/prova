@@ -52,7 +52,8 @@ pub trait Fs {
     fn remove(&self, path: &str) -> io::Result<()>;
     /// Returns `true` if `path` exists.
     fn exists(&self, path: &str) -> bool;
-    /// Lists files under `dir` in deterministic sorted order.
+    /// Lists the files directly in `dir`, without those in directories below it, in sorted order. Fails
+    /// if `dir` does not exist.
     fn list_dir(&self, dir: &str) -> io::Result<Vec<String>>;
     /// Makes the current state of `path` durable: its bytes and name, or that it is gone.
     fn sync_file(&self, path: &str) -> io::Result<()>;
@@ -88,7 +89,12 @@ fn sync_name(path: &Path) -> io::Result<()> {
 
 /// Makes the bytes and the name of `path` durable, or that it is gone.
 fn sync_path(path: &Path) -> io::Result<()> {
-    match std::fs::OpenOptions::new().write(true).open(path) {
+    // Windows cannot sync a directory, and syncs a file only for someone who may write to it.
+    if cfg!(windows) && path.is_dir() {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    match options.read(true).write(cfg!(windows)).open(path) {
         Ok(file) => file.sync_all()?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
@@ -103,10 +109,50 @@ fn unsynced() -> MutexGuard<'static, BTreeSet<PathBuf>> {
     PATHS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Notes a change. Comes after it, or a sync in between would forget it, and also if it failed, because
-/// part of it may have been made.
+/// How many names to remember before syncing them, for a program that never does.
+const MAX_UNSYNCED: usize = 10_000;
+
+/// Notes a change. Comes after it, or a sync in between would forget it.
 fn note(path: &str) -> io::Result<()> {
-    unsynced().insert(std::path::absolute(path)?);
+    let path = std::path::absolute(path)?;
+    let mut paths = unsynced();
+    paths.insert(path);
+    if paths.len() > MAX_UNSYNCED {
+        // What fails stays in the list, so `sync_all` still reports it.
+        drop(sync_each(&mut paths, sync_path));
+    }
+    Ok(())
+}
+
+/// Syncs all `paths` and keeps those that fail. Returns the first error.
+fn sync_each(
+    paths: &mut BTreeSet<PathBuf>,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut result = Ok(());
+    paths.retain(|path| {
+        let synced = sync(path);
+        let failed = synced.is_err();
+        if result.is_ok() {
+            result = synced;
+        }
+        failed
+    });
+    result
+}
+
+/// How the names of unfinished files of [`Fs::write_atomic`] start.
+const TEMPORARY: &str = ".prova-tmp-";
+
+/// Gives the new `file` the permissions of the one at `path`, if there is one.
+#[cfg_attr(not(unix), allow(unused_variables, clippy::unnecessary_wraps))]
+fn keep_permissions(path: &Path, file: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    match std::fs::metadata(path) {
+        Ok(old) => file.set_permissions(old.permissions())?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     Ok(())
 }
 
@@ -123,7 +169,12 @@ fn create_parents(path: &Path) -> io::Result<()> {
 
 /// Production environment backed directly by `std::time` and `std::fs`.
 ///
-/// It remembers the name of every file that it changed until that is synced, for [`Fs::sync_all`].
+/// It remembers the names of files that it changed until they are synced, for [`Fs::sync_all`]. After
+/// 10,000 names it syncs them itself.
+///
+/// [`Fs::write_atomic`] replaces the file by a new one. On Unix that keeps the permissions, but not the
+/// owner. On Windows the new file gets the permissions of its directory. A symbolic link is replaced too,
+/// and not the file that it points to.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealEnv;
 
@@ -154,8 +205,13 @@ impl Fs for RealEnv {
 
     #[allow(clippy::disallowed_methods)]
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+
         create_parents(Path::new(path))?;
-        let result = std::fs::write(path, bytes);
+        let mut file = std::fs::File::create(path)?;
+        let result = file.write_all(bytes);
+        drop(file);
+        // Also after an error, because the old contents are gone.
         note(path)?;
         result
     }
@@ -173,7 +229,7 @@ impl Fs for RealEnv {
         let mut last_err = None;
         for attempt in 0..32u32 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent(dest).join(format!(".prova-tmp-{pid}-{seq}-{attempt}"));
+            let tmp = parent(dest).join(format!("{TEMPORARY}{pid}-{seq}-{attempt}"));
             let mut file = match std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -186,7 +242,9 @@ impl Fs for RealEnv {
                 }
                 Err(err) => return Err(err),
             };
-            let res = file.write_all(bytes).and_then(|()| file.sync_all());
+            let res = keep_permissions(dest, &file)
+                .and_then(|()| file.write_all(bytes))
+                .and_then(|()| file.sync_all());
             drop(file);
             if let Err(err) = res {
                 let _ = std::fs::remove_file(&tmp);
@@ -196,24 +254,27 @@ impl Fs for RealEnv {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err);
             }
-            return sync_name(dest);
+            // The bytes are safe, but the name may not be yet. If this fails, `sync_all` tries again.
+            note(path)?;
+            return self.sync_file(path);
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
 
     #[allow(clippy::disallowed_methods)]
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let result = std::fs::rename(from, to);
+        // As in the simulation, but a missing file is an error before anything is created.
+        std::fs::symlink_metadata(from)?;
+        create_parents(Path::new(to))?;
+        std::fs::rename(from, to)?;
         note(from)?;
-        note(to)?;
-        result
+        note(to)
     }
 
     #[allow(clippy::disallowed_methods)]
     fn remove(&self, path: &str) -> io::Result<()> {
-        let result = std::fs::remove_file(path);
-        note(path)?;
-        result
+        std::fs::remove_file(path)?;
+        note(path)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -226,6 +287,8 @@ impl Fs for RealEnv {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
+                // Another thread's `write_atomic`, or one that was interrupted.
+                && !entry.file_name().to_string_lossy().starts_with(TEMPORARY)
                 && let Some(text) = entry.path().to_str()
             {
                 entries.push(text.replace('\\', "/"));
@@ -244,12 +307,7 @@ impl Fs for RealEnv {
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        let mut paths = unsynced();
-        while let Some(path) = paths.first() {
-            sync_path(path)?;
-            paths.pop_first();
-        }
-        Ok(())
+        sync_each(&mut unsynced(), sync_path)
     }
 }
 
@@ -515,16 +573,35 @@ mod tests {
         RealEnv.sync_all()?;
         assert_eq!(noted(), 0);
 
-        // Something that is no file cannot be synced as one.
+        // What failed without changing anything is not in the way, and neither is a directory.
         std::fs::create_dir(dir.join("e"))?;
-        unsynced().extend([dir.join("e"), dir.join("f")]);
-        assert!(RealEnv.sync_all().is_err());
-        assert_eq!(noted(), 2);
-        assert!(RealEnv.sync_file(&path("e")).is_err());
-        assert_eq!(noted(), 2);
-        std::fs::remove_dir_all(&dir)?;
-        RealEnv.sync_all()?;
+        assert!(RealEnv.write(&path(&"n".repeat(300)), b"").is_err());
+        assert!(RealEnv.write(&path("e"), b"").is_err());
+        assert!(RealEnv.remove(&path("f")).is_err());
+        assert!(RealEnv.rename(&path("f"), &path("g/f")).is_err());
+        assert!(!RealEnv.exists(&path("g")));
         assert_eq!(noted(), 0);
-        Ok(())
+        RealEnv.rename(&path("e"), &path("h"))?;
+        RealEnv.sync_all()?;
+
+        // An atomic write is durable, whatever came before.
+        RealEnv.write(&path("a"), b"a")?;
+        RealEnv.write_atomic(&path("a"), b"b")?;
+        assert_eq!(noted(), 0);
+
+        // One that fails does not stop the others.
+        let mut paths = BTreeSet::from(["a", "b", "c"].map(PathBuf::from));
+        let fail = |path: &Path| match path.to_str() {
+            Some("b") => Err(io::Error::other("b")),
+            _ => Ok(()),
+        };
+        assert!(sync_each(&mut paths, fail).is_err());
+        assert_eq!(paths, BTreeSet::from([PathBuf::from("b")]));
+
+        // The list does not grow for ever.
+        unsynced().extend((0..MAX_UNSYNCED).map(|n| dir.join(format!("gone/{n}"))));
+        RealEnv.write(&path("a"), b"c")?;
+        assert_eq!(noted(), 0);
+        std::fs::remove_dir_all(&dir)
     }
 }

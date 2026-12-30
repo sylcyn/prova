@@ -3,8 +3,11 @@
 //!
 //! Ordinary writes and renames land in the volatile buffer until [`SimFs::sync_file`],
 //! [`SimFs::sync_all`], or [`SimFs::write_atomic`] commits them. Calling [`SimFs::crash`] drops
-//! everything that was not synced, while [`SimFs::crash_with_tape`] explores partial/torn writes
-//! and half-persisted metadata changes.
+//! everything that was not synced, while [`SimFs::crash_with_tape`] explores every mix of changes that
+//! could have reached the disk, including partial/torn writes.
+//!
+//! As with `RealEnv`, writing or renaming to a path creates the directories above it. They survive a
+//! crash.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -21,14 +24,41 @@ pub struct SimFs {
     inner: Arc<Mutex<FsState>>,
 }
 
+/// Files by number, so that a rename moves a file together with writes that are not on the disk yet.
+#[derive(Debug, Clone, Default)]
+struct Disk {
+    names: BTreeMap<String, u64>,
+    data: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Disk {
+    fn get(&self, path: &str) -> Option<&Vec<u8>> {
+        self.data.get(self.names.get(path)?)
+    }
+}
+
+/// A change that a crash can undo.
+#[derive(Debug, Clone)]
+enum Change {
+    /// With the name of a new file, which appears only together with some of its bytes.
+    Data(u64, Vec<u8>, Option<String>),
+    Create(String, u64),
+    Rename(String, String, u64),
+    Remove(String),
+}
+
 #[derive(Debug, Default)]
 struct FsState {
-    /// Committed durable files surviving a crash.
-    durable: BTreeMap<String, Vec<u8>>,
-    /// Live visible files including uncommitted writes.
-    visible: BTreeMap<String, Vec<u8>>,
-    /// Paths whose data was written via [`SimFs::write`] and has not been synced yet.
-    dirty: BTreeSet<String>,
+    /// What certainly survives a crash.
+    durable: Disk,
+    /// What the program sees.
+    live: Disk,
+    /// What led from `durable` to `live`, in order.
+    pending: Vec<Change>,
+    /// Directories that were created. The root always exists.
+    dirs: BTreeSet<String>,
+    /// The number of the next file.
+    next: u64,
     /// Next mutating operation index (for deterministic fault injection).
     ops: u64,
     /// Optional 0-based operation indices at which mutating calls fail with `io::Error`.
@@ -46,12 +76,86 @@ impl FsState {
         }
         Ok(())
     }
+
+    /// Creates the directories above `path`, which must be able to name a file.
+    fn make_parents(&mut self, path: &str) -> io::Result<()> {
+        if path.is_empty() || self.dirs.contains(path) {
+            let message = format!("is a directory: {path}");
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, message));
+        }
+        let above: Vec<_> = path.match_indices('/').map(|(at, _)| &path[..at]).collect();
+        if let Some(file) = above.iter().find(|dir| self.live.names.contains_key(**dir)) {
+            let message = format!("not a directory: {file}");
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, message));
+        }
+        self.dirs.extend(above.into_iter().map(str::to_owned));
+        Ok(())
+    }
+
+    fn put(&mut self, key: String, bytes: Vec<u8>) {
+        let (file, name) = if let Some(file) = self.live.names.get(&key) {
+            (*file, None)
+        } else {
+            self.next += 1;
+            self.live.names.insert(key.clone(), self.next);
+            (self.next, Some(key))
+        };
+        self.live.data.insert(file, bytes.clone());
+        self.pending.push(Change::Data(file, bytes, name));
+    }
+
+    /// Makes `path` durable. The other name of a renamed file stays as it was.
+    fn sync(&mut self, path: &str) {
+        let file = self.live.names.get(path).copied();
+        if let Some(file) = file {
+            let bytes = self.live.data.get(&file).cloned().unwrap_or_default();
+            self.durable.data.insert(file, bytes);
+            self.durable.names.insert(path.to_owned(), file);
+        } else {
+            self.durable.names.remove(path);
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.pending = pending
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Create(name, _) | Change::Remove(name) if name == path => None,
+                Change::Data(data, ..) if Some(data) == file => None,
+                Change::Data(data, bytes, name) => {
+                    Some(Change::Data(data, bytes, name.filter(|name| name != path)))
+                }
+                Change::Rename(from, to, _) if to == path => {
+                    (from != path).then_some(Change::Remove(from))
+                }
+                Change::Rename(from, to, file) if from == path => Some(Change::Create(to, file)),
+                other => Some(other),
+            })
+            .collect();
+        self.forget();
+    }
+
+    /// Drops the bytes of files that nothing refers to any more.
+    fn forget(&mut self) {
+        let mut used: BTreeSet<u64> = self.live.names.values().copied().collect();
+        used.extend(self.durable.names.values());
+        used.extend(self.pending.iter().filter_map(|change| match change {
+            Change::Data(file, ..) | Change::Create(_, file) | Change::Rename(_, _, file) => {
+                Some(*file)
+            }
+            Change::Remove(_) => None,
+        }));
+        self.live.data.retain(|file, _| used.contains(file));
+        self.durable.data.retain(|file, _| used.contains(file));
+    }
 }
 
 fn normalize(path: &str) -> String {
-    let trimmed = path.trim().replace('\\', "/");
-    let trimmed = trimmed.trim_start_matches("./").trim_end_matches('/');
-    trimmed.to_owned()
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches("./").trim_end_matches('/');
+    if path == "." { "" } else { path }.to_owned()
+}
+
+fn not_found(path: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("not found: {path}"))
 }
 
 impl SimFs {
@@ -92,24 +196,24 @@ impl SimFs {
     /// Reads the live contents of `path`.
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         let key = normalize(path);
-        self.lock()
-            .visible
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("not found: {key}")))
+        let found = self.lock().live.get(&key).cloned();
+        found.ok_or_else(|| not_found(&key))
     }
 
     /// Writes `bytes` into the volatile buffer at `path`.
     ///
     /// A subsequent [`Self::crash`] before [`Self::sync_file`] or [`Self::sync_all`] drops this
     /// write. A [`Self::crash_with_tape`] may leave a truncated prefix on disk.
+    ///
+    /// An injected failure leaves an empty file, because a real one can come after the old contents were
+    /// dropped.
     pub fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
-        state.check_fault("write")?;
+        let fault = state.check_fault("write");
         let key = normalize(path);
-        state.visible.insert(key.clone(), bytes.to_vec());
-        state.dirty.insert(key);
-        Ok(())
+        state.make_parents(&key)?;
+        state.put(key, if fault.is_ok() { bytes } else { &[] }.to_vec());
+        fault
     }
 
     /// Atomically writes and syncs `bytes` to `path` so it survives any subsequent crash.
@@ -117,32 +221,31 @@ impl SimFs {
         let mut state = self.lock();
         state.check_fault("write_atomic")?;
         let key = normalize(path);
-        state.visible.insert(key.clone(), bytes.to_vec());
-        state.durable.insert(key.clone(), bytes.to_vec());
-        state.dirty.remove(&key);
+        state.make_parents(&key)?;
+        // It takes the place of the old file, whose own changes may still be on their way.
+        state.live.names.remove(&key);
+        state.put(key.clone(), bytes.to_vec());
+        state.sync(&key);
         Ok(())
     }
 
     /// Renames `from` to `to` in the volatile buffer (replacing `to` if present).
     ///
-    /// The rename becomes durable once both names are synced with [`Self::sync_file`]. If `from` was already synced via
-    /// [`Self::sync_file`], its payload will not be torn by [`Self::crash_with_tape`].
+    /// The rename becomes durable once both names are synced with [`Self::sync_file`]. If `from` was
+    /// already synced, [`Self::crash_with_tape`] leaves it whole, under one of the two names.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("rename")?;
         let src = normalize(from);
         let dst = normalize(to);
-        let data = state
-            .visible
-            .remove(&src)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("not found: {src}")))?;
-        let was_dirty = state.dirty.remove(&src);
-        if was_dirty {
-            state.dirty.insert(dst.clone());
-        } else {
-            state.dirty.remove(&dst);
+        let file = *state.live.names.get(&src).ok_or_else(|| not_found(&src))?;
+        if src == dst {
+            return Ok(());
         }
-        state.visible.insert(dst, data);
+        state.make_parents(&dst)?;
+        state.live.names.remove(&src);
+        state.live.names.insert(dst.clone(), file);
+        state.pending.push(Change::Rename(src, dst, file));
         Ok(())
     }
 
@@ -151,53 +254,38 @@ impl SimFs {
         let mut state = self.lock();
         state.check_fault("remove")?;
         let key = normalize(path);
-        state.dirty.remove(&key);
-        state
-            .visible
-            .remove(&key)
-            .map(drop)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("not found: {key}")))
+        if state.live.names.remove(&key).is_none() {
+            return Err(not_found(&key));
+        }
+        state.pending.push(Change::Remove(key));
+        Ok(())
     }
 
-    /// Returns `true` if `path` exists in the live view.
+    /// Returns `true` if `path` exists in the live view, as a file or a directory.
     pub fn exists(&self, path: &str) -> bool {
-        self.lock().visible.contains_key(&normalize(path))
+        let (key, state) = (normalize(path), self.lock());
+        state.live.names.contains_key(&key) || state.dirs.contains(&key)
     }
 
-    /// Lists file paths whose prefix matches `dir` in deterministic sorted order.
+    /// Lists the files directly in `dir`, without those in directories below it, in sorted order.
+    ///
+    /// Fails if nothing has created `dir`, as a real one that is missing does. `""` and `"."` always
+    /// exist.
     pub fn list_dir(&self, dir: &str) -> io::Result<Vec<String>> {
-        let prefix = normalize(dir);
-        let state = self.lock();
-        let out = state
-            .visible
-            .keys()
-            .filter(|path| {
-                if prefix.is_empty() {
-                    true
-                } else {
-                    path.strip_prefix(&prefix)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                }
-            })
-            .cloned()
-            .collect();
-        Ok(out)
+        let (dir, state) = (normalize(dir), self.lock());
+        if !dir.is_empty() && !state.dirs.contains(&dir) {
+            return Err(not_found(&dir));
+        }
+        let parent = |path: &str| path.rfind('/').unwrap_or(0);
+        let inside = |path: &&String| path[..parent(path)] == dir;
+        Ok(state.live.names.keys().filter(inside).cloned().collect())
     }
 
     /// Commits the current state of `path` to durable storage: its bytes, or that it is gone.
     pub fn sync_file(&self, path: &str) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("sync_file")?;
-        let key = normalize(path);
-        state.dirty.remove(&key);
-        match state.visible.get(&key).cloned() {
-            Some(bytes) => {
-                state.durable.insert(key, bytes);
-            }
-            None => {
-                state.durable.remove(&key);
-            }
-        }
+        state.sync(&normalize(path));
         Ok(())
     }
 
@@ -205,8 +293,8 @@ impl SimFs {
     pub fn sync_all(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("sync_all")?;
-        state.durable = state.visible.clone();
-        state.dirty.clear();
+        state.durable = state.live.clone();
+        state.pending.clear();
         Ok(())
     }
 
@@ -214,81 +302,62 @@ impl SimFs {
     /// state.
     pub fn crash(&self) {
         let mut state = self.lock();
-        state.visible = state.durable.clone();
-        state.dirty.clear();
+        state.live = state.durable.clone();
+        state.pending.clear();
     }
 
     /// Simulates power loss with torn writes and partial persistence driven by `tape`.
     ///
-    /// For every path whose volatile and durable contents differ:
-    /// - A file with unsynced writes may revert to durable state, persist a truncated prefix of
-    ///   its new bytes (`0..=len`), or persist completely.
-    /// - An already-synced file moved by an unsynced rename either reverts or persists intact
-    ///   (never torn).
-    /// - An unsynced removal may either take effect or be lost.
+    /// Each change since the last sync may have reached the disk or not, whatever became of the others:
+    /// - A write may be lost, leave a truncated prefix of its bytes (`0..=len`), or persist completely.
+    /// - A renamed file has its old name or its new one. If it was synced before, it is never torn.
+    /// - A new file or a removal may either take effect or be lost.
     pub fn crash_with_tape(&self, tape: &mut Tape) {
         let mut state = self.lock();
-        let paths: BTreeSet<String> = state
-            .durable
-            .keys()
-            .chain(state.visible.keys())
-            .cloned()
-            .collect();
-
-        let mut recovered = BTreeMap::new();
-        for path in paths {
-            let durable = state.durable.get(&path);
-            let visible = state.visible.get(&path);
-            if durable == visible {
-                if let Some(bytes) = durable {
-                    recovered.insert(path, bytes.clone());
-                }
-                continue;
-            }
-            match (durable, visible) {
-                (Some(old), None) => {
-                    // Unsynced deletion: either the unlink reached disk or it did not.
-                    if !tape.draw_bool().unwrap_or(false) {
-                        recovered.insert(path, old.clone());
+        let mut disk = state.durable.clone();
+        for change in std::mem::take(&mut state.pending) {
+            match change {
+                Change::Data(file, mut bytes, name) => {
+                    // 0 = lost, 1 = torn prefix, 2 = full write.
+                    let kept = tape.draw_u64(2).unwrap_or(0);
+                    if kept == 1 {
+                        let max = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        let cut = tape.draw_u64(max).unwrap_or(0);
+                        bytes.truncate(usize::try_from(cut).unwrap_or(usize::MAX));
+                    }
+                    if kept > 0 {
+                        disk.data.insert(file, bytes);
+                        disk.names.extend(name.map(|name| (name, file)));
                     }
                 }
-                (old, Some(new_bytes)) if state.dirty.contains(&path) => {
-                    // Unsynced data write: 0 = revert, 1 = torn prefix, 2 = full new write.
-                    match tape.draw_u64(2).unwrap_or(0) {
-                        0 => {
-                            if let Some(old) = old {
-                                recovered.insert(path, old.clone());
-                            }
-                        }
-                        1 => {
-                            let max = u64::try_from(new_bytes.len()).unwrap_or(u64::MAX);
-                            let cut = usize::try_from(tape.draw_u64(max).unwrap_or(0))
-                                .unwrap_or(new_bytes.len());
-                            recovered.insert(path, new_bytes[..cut].to_vec());
-                        }
-                        _ => {
-                            recovered.insert(path, new_bytes.clone());
-                        }
-                    }
+                _ if !tape.draw_bool().unwrap_or(false) => {}
+                Change::Create(path, file) => {
+                    disk.names.insert(path, file);
                 }
-                (old, Some(new_bytes)) => {
-                    // Already-synced payload placed via unsynced rename: either persists or reverts.
-                    if tape.draw_bool().unwrap_or(false) {
-                        recovered.insert(path, new_bytes.clone());
-                    } else if let Some(old) = old {
-                        recovered.insert(path, old.clone());
-                    }
+                Change::Rename(_, to, file) => {
+                    disk.names.retain(|_, other| *other != file);
+                    disk.names.insert(to, file);
                 }
-                (None, None) => {}
+                Change::Remove(path) => {
+                    disk.names.remove(&path);
+                }
             }
         }
-        state.dirty.clear();
-        state.durable = recovered.clone();
-        state.visible = recovered;
+        // A new file whose bytes were lost is empty.
+        let Disk { names, data } = &mut disk;
+        for file in names.values() {
+            data.entry(*file).or_default();
+        }
+        state.live = disk.clone();
+        state.durable = disk;
     }
 
     /// Returns a snapshot of every live file in deterministic order.
     pub fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
-        self.lock().visible.clone()
+        let state = self.lock();
+        let names = state.live.names.iter();
+        names
+            .filter_map(|(path, file)| Some((path.clone(), state.live.data.get(file)?.clone())))
+            .collect()
     }
 }

@@ -35,7 +35,8 @@ pub struct ModelReport {
     pub explored_states: usize,
     /// State transitions evaluated.
     pub transitions: usize,
-    /// `true` if exploration stopped at `max_states` before exhausting the state space.
+    /// `true` if exploration stopped at `max_states` before exhausting the state space, or if the model
+    /// has no initial state, so that nothing was checked.
     pub truncated: bool,
 }
 
@@ -128,6 +129,8 @@ pub fn explore<M: Model>(
         });
         queue.push_back(idx);
     }
+
+    truncated |= nodes.is_empty();
 
     while let Some(current_idx) = queue.pop_front() {
         let current_state = nodes[current_idx].state.clone();
