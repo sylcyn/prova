@@ -140,7 +140,7 @@ fn sim_fs_supports_rename_sync_file_multi_faults_and_torn_writes() -> Result<(),
     let env = SimEnv::seeded(1);
     env.write("a.tmp", b"hello-world")
         .map_err(|e| e.to_string())?;
-    env.fs().sync_file("a.tmp").map_err(|e| e.to_string())?;
+    env.sync_file("a.tmp").map_err(|e| e.to_string())?;
     env.rename("a.tmp", "a.bin").map_err(|e| e.to_string())?;
     // Rename was not synced yet, so a clean crash reverts to `a.tmp`.
     env.fs().crash();
@@ -197,6 +197,7 @@ fn real_env_supports_clock_entropy_fs_and_no_faults() -> Result<(), String> {
     let dir_str = dir.to_string_lossy().into_owned();
 
     RealEnv.write(&a, b"first").map_err(|e| e.to_string())?;
+    RealEnv.sync_file(&a).map_err(|e| e.to_string())?;
     assert!(RealEnv.exists(&a));
     assert_eq!(RealEnv.read(&a).map_err(|e| e.to_string())?, b"first");
 

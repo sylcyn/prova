@@ -52,6 +52,8 @@ pub trait Fs {
     fn exists(&self, path: &str) -> bool;
     /// Lists files under `dir` in deterministic sorted order.
     fn list_dir(&self, dir: &str) -> io::Result<Vec<String>>;
+    /// Flushes buffered writes for a single `path` to durable storage.
+    fn sync_file(&self, path: &str) -> io::Result<()>;
     /// Flushes buffered writes to durable storage.
     fn sync_all(&self) -> io::Result<()>;
 }
@@ -179,6 +181,13 @@ impl Fs for RealEnv {
         }
         entries.sort();
         Ok(entries)
+    }
+
+    fn sync_file(&self, path: &str) -> io::Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()
     }
 
     fn sync_all(&self) -> io::Result<()> {
@@ -338,6 +347,10 @@ impl Fs for SimEnv {
 
     fn list_dir(&self, dir: &str) -> io::Result<Vec<String>> {
         self.fs.list_dir(dir)
+    }
+
+    fn sync_file(&self, path: &str) -> io::Result<()> {
+        self.fs.sync_file(path)
     }
 
     fn sync_all(&self) -> io::Result<()> {
