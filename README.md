@@ -1,4 +1,11 @@
-# Prova
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sylcyn/prova/main/.github/prova-white.svg">
+    <img src="https://raw.githubusercontent.com/sylcyn/prova/main/.github/prova-black.svg" alt="" width="160">
+  </picture>
+  <br>
+  Prova
+</h1>
 
 Prova is a zero-dependency deterministic verification, capability injection, and finite-state model
 checking library for Rust.
@@ -68,7 +75,3 @@ domains use a seeded choice tape and shrink any failure to a minimal reproducibl
 
 For stateful protocols and crash recovery, implement `Model` and call `explore(&model, max_states)`
 to check every reachable state up to the limit and get the shortest failing action sequence.
-
-## License
-
-[Apache-2.0](LICENSE)
