@@ -21,7 +21,7 @@ pub trait Stateful {
     type Action: Clone + fmt::Debug;
 
     /// Creates a fresh `(sut, reference)` pair for one run.
-    fn init(&self) -> (Self::Sut, Self::Reference);
+    fn init(&self) -> Result<(Self::Sut, Self::Reference), String>;
 
     /// Draws the next valid action given the current reference state, returning `None` if no
     /// action can be drawn or `tape` is exhausted.
@@ -82,7 +82,7 @@ fn run_once<S: Stateful>(
     max_steps: usize,
     tape: &mut Tape,
 ) -> Result<(), (Vec<S::Action>, String)> {
-    let (mut sut, mut reference) = suite.init();
+    let (mut sut, mut reference) = suite.init().map_err(|msg| (Vec::new(), msg))?;
     if let Err(msg) = suite.check_invariant(&sut, &reference) {
         return Err((Vec::new(), msg));
     }

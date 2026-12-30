@@ -115,8 +115,8 @@ impl Stateful for CacheOracle {
     type Reference = BTreeMap<u8, u8>;
     type Action = CacheOp;
 
-    fn init(&self) -> (BuggyCache, BTreeMap<u8, u8>) {
-        (BuggyCache::new(), BTreeMap::new())
+    fn init(&self) -> Result<(BuggyCache, BTreeMap<u8, u8>), String> {
+        Ok((BuggyCache::new(), BTreeMap::new()))
     }
 
     fn draw_action(&self, _reference: &BTreeMap<u8, u8>, tape: &mut Tape) -> Option<CacheOp> {

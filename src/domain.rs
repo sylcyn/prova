@@ -66,6 +66,23 @@ impl Checkable for u64 {
     }
 }
 
+impl Checkable for u128 {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        let low = Self::from(tape.draw_u64(u64::MAX)?);
+        let high = Self::from(tape.draw_u64(u64::MAX)?);
+        Some((high << 64) | low)
+    }
+}
+
+impl Checkable for i128 {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        let raw = u128::from_tape(tape)?;
+        let half = (raw >> 1).cast_signed();
+        let sign = -((raw & 1).cast_signed());
+        Some(half ^ sign)
+    }
+}
+
 impl Checkable for usize {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
         let max = u64::try_from(Self::MAX).unwrap_or(u64::MAX);

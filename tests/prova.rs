@@ -71,6 +71,9 @@ fn richer_generators_and_tape_helpers_respect_bounds() -> Result<(), String> {
         let set = BTreeSet::<u8>::from_tape(tape).ok_or("exhausted")?;
         ensure!(set.len() <= 32, "set too large");
 
+        let big = i128::from_tape(tape).ok_or("exhausted")?;
+        ensure!(big.wrapping_add(1).wrapping_sub(1) == big, "i128 check");
+
         let map = BTreeMap::<u8, bool>::from_tape(tape).ok_or("exhausted")?;
         ensure!(map.len() <= 32, "map too large");
         Ok(())
@@ -362,8 +365,8 @@ impl Stateful for BuggyMapOracle {
     type Reference = BTreeMap<u8, u8>;
     type Action = MapOp;
 
-    fn init(&self) -> (BTreeMap<u8, u8>, BTreeMap<u8, u8>) {
-        (BTreeMap::new(), BTreeMap::new())
+    fn init(&self) -> Result<(BTreeMap<u8, u8>, BTreeMap<u8, u8>), String> {
+        Ok((BTreeMap::new(), BTreeMap::new()))
     }
 
     fn draw_action(&self, _reference: &BTreeMap<u8, u8>, tape: &mut Tape) -> Option<MapOp> {
@@ -409,6 +412,35 @@ fn stateful_runner_shrinks_oracle_divergence_to_minimal_actions() -> Result<(), 
         .err()
         .ok_or_else(|| "expected stateful oracle failure".to_owned())?;
     assert_eq!(failure.actions, vec![MapOp::Set(2, 2), MapOp::Get(2)]);
+    Ok(())
+}
+
+#[test]
+fn stateful_init_error_surfaces_cleanly_without_panicking() -> Result<(), String> {
+    struct FailingInit;
+    impl Stateful for FailingInit {
+        type Sut = ();
+        type Reference = ();
+        type Action = ();
+
+        fn init(&self) -> Result<((), ()), String> {
+            Err("setup failed".to_owned())
+        }
+
+        fn draw_action(&self, _reference: &(), _tape: &mut Tape) -> Option<()> {
+            None
+        }
+
+        fn step(&self, _sut: &mut (), _reference: &mut (), _action: &()) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let failure = check_stateful(Config::default().cases(5), 4, &FailingInit)
+        .err()
+        .ok_or_else(|| "expected init failure".to_owned())?;
+    assert_eq!(failure.actions.len(), 0);
+    assert_eq!(failure.message, "setup failed");
     Ok(())
 }
 

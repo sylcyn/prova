@@ -62,6 +62,13 @@ impl Config {
         self.exhaustive_limit = limit;
         self
     }
+
+    /// Sets the maximum number of choices one tape may draw.
+    #[must_use]
+    pub const fn max_choices(mut self, limit: usize) -> Self {
+        self.max_choices = limit;
+        self
+    }
 }
 
 /// Outcome of a passing verification run.
