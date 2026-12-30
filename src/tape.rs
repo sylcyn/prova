@@ -145,6 +145,51 @@ impl Tape {
         usize::try_from(self.draw_u64(max)?).ok()
     }
 
+    /// Draws a `u64` in `low..=high`, returning `None` if `low > high` or the tape is exhausted.
+    pub fn draw_range(&mut self, low: u64, high: u64) -> Option<u64> {
+        let span = high.checked_sub(low)?;
+        Some(low + self.draw_u64(span)?)
+    }
+
+    /// Draws an `i64` in `low..=high`, returning `None` if `low > high` or the tape is exhausted.
+    pub fn draw_i64_range(&mut self, low: i64, high: i64) -> Option<i64> {
+        if low > high {
+            return None;
+        }
+        let span = high.abs_diff(low);
+        let offset = self.draw_u64(span)?;
+        Some(low.wrapping_add_unsigned(offset))
+    }
+
+    /// Draws one element from `items`, returning `None` if `items` is empty or the tape ends.
+    pub fn draw_one_of<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        let idx = self.draw_index(items.len())?;
+        items.get(idx)
+    }
+
+    /// Draws a byte vector of length `0..=max_len`.
+    pub fn draw_bytes(&mut self, max_len: usize) -> Option<Vec<u8>> {
+        let max = u64::try_from(max_len).ok()?;
+        let len = usize::try_from(self.draw_u64(max)?).ok()?;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(u8::try_from(self.draw_u64(u64::from(u8::MAX))?).ok()?);
+        }
+        Some(out)
+    }
+
+    /// Draws a printable ASCII string of length `0..=max_len`.
+    pub fn draw_ascii(&mut self, max_len: usize) -> Option<String> {
+        let max = u64::try_from(max_len).ok()?;
+        let len = usize::try_from(self.draw_u64(max)?).ok()?;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            let code = u8::try_from(self.draw_u64(94)? + 32).ok()?;
+            out.push(char::from(code));
+        }
+        Some(out)
+    }
+
     /// Returns the choices drawn so far.
     pub fn recorded(&self) -> &[u64] {
         &self.recorded
@@ -188,22 +233,33 @@ pub fn shrink_choices(
     loop {
         let mut improved = false;
 
-        // 1. Delete progressively smaller slices from the tape.
+        // 1. Delete progressively smaller slices from the tape. For small windows (<= 4 choices,
+        //    such as one key-value pair or stateful action), slide by 1 so unaligned items shrink.
+        let mut windows = Vec::new();
         let mut chunk = best.len().div_ceil(2);
-        while chunk > 0 && steps < max_steps {
+        while chunk > 4 {
+            windows.push(chunk);
+            chunk /= 2;
+        }
+        for small in [4usize, 3, 2, 1] {
+            if small < best.len() {
+                windows.push(small);
+            }
+        }
+        for win in windows {
+            let step = if win <= 4 { 1 } else { win };
             let mut idx = 0usize;
             while idx < best.len() && steps < max_steps {
-                let end = (idx + chunk).min(best.len());
+                let end = (idx + win).min(best.len());
                 let mut candidate = Vec::with_capacity(best.len() - (end - idx));
                 candidate.extend_from_slice(&best[..idx]);
                 candidate.extend_from_slice(&best[end..]);
                 if try_candidate(candidate, &mut best, &mut steps) {
                     improved = true;
                 } else {
-                    idx += chunk;
+                    idx += step;
                 }
             }
-            chunk /= 2;
         }
 
         // 2. Minimize each remaining choice towards zero via binary search.

@@ -13,13 +13,15 @@ checking library for Rust.
 - **Zero dependencies.** Pure `std`, fast builds, reproducible across targets.
 - **Explicit capabilities.** Pass `Clock`, `Entropy`, `Fs` and `Faults` in signatures, or install a
   scoped simulation with `scoped::provide`.
-- **Crash-aware simulation.** `SimFs` separates buffered writes from durable `sync_all` state and
-  simulates power loss with `crash()`.
+- **Crash-aware simulation.** `SimFs` separates buffered writes and renames from durable `sync_all`
+  state, with clean (`crash`) and torn-write (`crash_with_tape`) power-loss simulation.
 - **Choice-tape shrinking.** One universal shrinker minimizes generated inputs, schedules, clock
   jumps and injected faults together.
-- **Finite-state model checking.** `explore` runs breadth-first search over a `Model` and returns
-  the shortest counterexample trace.
-- **Kani bridge.** Under `cfg(kani)`, `check` and `check_tape` draw symbolically from `kani::any()`.
+- **Stateful & finite-state checking.** `check_stateful` shrinks failing action sequences against a
+  reference oracle, and `explore` runs breadth-first search over a `Model` to find the shortest
+  counterexample trace.
+- **Kani bridge.** Under `cfg(kani)`, `check`, `check_tape` and `check_stateful` draw symbolically
+  from `kani::any()`.
 
 ## Capabilities
 
@@ -60,18 +62,31 @@ Copy [`clippy.toml`](clippy.toml) into your repository to forbid direct calls to
 ## Property and state verification
 
 ```rust
-use prova::{Config, check};
+use prova::{Config, check, ensure};
 
 check(Config::default(), |xs: Vec<u16>| {
     let mut sorted = xs.clone();
     sorted.sort();
-    assert_eq!(sorted.len(), xs.len());
+    ensure!(sorted.len() == xs.len(), "sort changed length");
     Ok(())
 })?;
 ```
 
-Small finite domains (`bool`, `u8`, `i8`, `Option<bool>`, ...) are checked exhaustively. Larger
-domains use a seeded choice tape and shrink any failure to a minimal reproducible choice sequence.
+Small finite domains (`bool`, `u8`, `i8`, `Option<bool>`, enums via `check_enum!`, ...) are checked
+exhaustively. Larger domains use a seeded choice tape and shrink any failure to a minimal
+reproducible choice sequence.
 
 For stateful protocols and crash recovery, implement `Model` and call `explore(&model, max_states)`
-to check every reachable state up to the limit and get the shortest failing action sequence.
+for breadth-first shortest traces, or implement `Stateful` and call `check_stateful` to shrink
+failing action sequences against a reference oracle.
+
+## Examples
+
+Each example focuses on one pattern and runs directly with Cargo:
+
+```sh
+cargo run --example capabilities
+cargo run --example properties
+cargo run --example crash_recovery
+cargo run --example model_checking
+```

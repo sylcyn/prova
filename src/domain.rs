@@ -1,5 +1,7 @@
 //! Value generation from a [`Tape`] and optional exhaustive enumeration for small domains.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::tape::Tape;
 
 /// A type that can be drawn from a [`Tape`] and optionally enumerated exhaustively.
@@ -13,6 +15,16 @@ pub trait Checkable: Sized {
     /// Returns every value in this type's domain when it is small enough to enumerate.
     fn exhaustive() -> Option<Vec<Self>> {
         None
+    }
+}
+
+impl Checkable for () {
+    fn from_tape(_tape: &mut Tape) -> Option<Self> {
+        Some(())
+    }
+
+    fn exhaustive() -> Option<Vec<Self>> {
+        Some(vec![()])
     }
 }
 
@@ -99,6 +111,16 @@ impl Checkable for i64 {
     }
 }
 
+impl<const N: usize> Checkable for [u8; N] {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        let mut out = [0u8; N];
+        for slot in &mut out {
+            *slot = u8::from_tape(tape)?;
+        }
+        Some(out)
+    }
+}
+
 impl<T: Checkable> Checkable for Option<T> {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
         if tape.draw_bool()? {
@@ -117,12 +139,32 @@ impl<T: Checkable> Checkable for Option<T> {
     }
 }
 
-/// Default cap on generated [`Vec`] and [`String`] lengths so runs stay fast.
-const DEFAULT_MAX_LEN: u64 = 32;
+impl<T: Checkable, E: Checkable> Checkable for Result<T, E> {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        if tape.draw_bool()? {
+            Some(Err(E::from_tape(tape)?))
+        } else {
+            Some(Ok(T::from_tape(tape)?))
+        }
+    }
+
+    fn exhaustive() -> Option<Vec<Self>> {
+        let oks = T::exhaustive()?;
+        let errs = E::exhaustive()?;
+        let mut out = Vec::with_capacity(oks.len().saturating_add(errs.len()));
+        out.extend(oks.into_iter().map(Ok));
+        out.extend(errs.into_iter().map(Err));
+        Some(out)
+    }
+}
+
+/// Default cap on generated collection lengths so runs stay fast.
+const DEFAULT_MAX_LEN: usize = 32;
 
 impl<T: Checkable> Checkable for Vec<T> {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
-        let len = usize::try_from(tape.draw_u64(DEFAULT_MAX_LEN)?).ok()?;
+        let max = u64::try_from(DEFAULT_MAX_LEN).ok()?;
+        let len = usize::try_from(tape.draw_u64(max)?).ok()?;
         let mut out = Self::with_capacity(len);
         for _ in 0..len {
             out.push(T::from_tape(tape)?);
@@ -131,16 +173,35 @@ impl<T: Checkable> Checkable for Vec<T> {
     }
 }
 
-impl Checkable for String {
+impl<T: Checkable + Ord> Checkable for BTreeSet<T> {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
-        let len = usize::try_from(tape.draw_u64(DEFAULT_MAX_LEN)?).ok()?;
-        let mut out = Self::with_capacity(len);
+        let max = u64::try_from(DEFAULT_MAX_LEN).ok()?;
+        let len = usize::try_from(tape.draw_u64(max)?).ok()?;
+        let mut out = Self::new();
         for _ in 0..len {
-            // Printable ASCII range (0x20..=0x7e) shrinks cleanly towards `' '` and letters.
-            let code = u8::try_from(tape.draw_u64(94)? + 32).ok()?;
-            out.push(char::from(code));
+            out.insert(T::from_tape(tape)?);
         }
         Some(out)
+    }
+}
+
+impl<K: Checkable + Ord, V: Checkable> Checkable for BTreeMap<K, V> {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        let max = u64::try_from(DEFAULT_MAX_LEN).ok()?;
+        let len = usize::try_from(tape.draw_u64(max)?).ok()?;
+        let mut out = Self::new();
+        for _ in 0..len {
+            let k = K::from_tape(tape)?;
+            let v = V::from_tape(tape)?;
+            out.insert(k, v);
+        }
+        Some(out)
+    }
+}
+
+impl Checkable for String {
+    fn from_tape(tape: &mut Tape) -> Option<Self> {
+        tape.draw_ascii(DEFAULT_MAX_LEN)
     }
 }
 

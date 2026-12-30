@@ -1,12 +1,16 @@
-//! In-memory filesystem with buffered vs. synced durability and simulated power-loss crashes.
+//! In-memory filesystem with buffered vs. synced durability, renames, and simulated power-loss
+//! crashes (including torn/partial writes driven by a [`Tape`]).
 //!
-//! Ordinary writes land in the volatile buffer until [`SimFs::sync_all`] or an atomic replace
-//! commits them. Calling [`SimFs::crash`] drops everything that was not synced, letting tests
-//! check crash recovery deterministically without touching disk.
+//! Ordinary writes and renames land in the volatile buffer until [`SimFs::sync_file`],
+//! [`SimFs::sync_all`], or [`SimFs::write_atomic`] commits them. Calling [`SimFs::crash`] drops
+//! everything that was not synced, while [`SimFs::crash_with_tape`] explores partial/torn writes
+//! and half-persisted metadata changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::tape::Tape;
 
 /// Deterministic in-memory filesystem separating volatile writes from durable state.
 ///
@@ -23,17 +27,17 @@ struct FsState {
     durable: BTreeMap<String, Vec<u8>>,
     /// Live visible files including uncommitted writes.
     visible: BTreeMap<String, Vec<u8>>,
-    /// Next write operation index (for deterministic fault injection).
+    /// Next mutating operation index (for deterministic fault injection).
     ops: u64,
-    /// Optional 0-based operation index at which the next mutating call fails with `io::Error`.
-    fail_at_op: Option<u64>,
+    /// Optional 0-based operation indices at which mutating calls fail with `io::Error`.
+    fail_ops: BTreeSet<u64>,
 }
 
 impl FsState {
     fn check_fault(&mut self, op_name: &str) -> io::Result<()> {
         let current = self.ops;
         self.ops = self.ops.saturating_add(1);
-        if self.fail_at_op == Some(current) {
+        if self.fail_ops.contains(&current) {
             return Err(io::Error::other(format!(
                 "injected filesystem failure during {op_name} at op {current}"
             )));
@@ -58,9 +62,24 @@ impl SimFs {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Configures a deterministic I/O error on the `op_index`-th mutating filesystem operation.
+    /// Configures a deterministic I/O error on the `op_index`-th mutating filesystem operation
+    /// (replacing any previously configured fault ops).
     pub fn fail_at_op(&self, op_index: Option<u64>) {
-        self.lock().fail_at_op = op_index;
+        let mut state = self.lock();
+        state.fail_ops.clear();
+        if let Some(idx) = op_index {
+            state.fail_ops.insert(idx);
+        }
+    }
+
+    /// Adds a deterministic I/O error on mutating operation `op_index`.
+    pub fn add_fail_op(&self, op_index: u64) {
+        self.lock().fail_ops.insert(op_index);
+    }
+
+    /// Clears all scheduled filesystem I/O faults.
+    pub fn clear_faults(&self) {
+        self.lock().fail_ops.clear();
     }
 
     /// Returns how many mutating filesystem operations have been attempted so far.
@@ -80,7 +99,8 @@ impl SimFs {
 
     /// Writes `bytes` into the volatile buffer at `path`.
     ///
-    /// A subsequent [`Self::crash`] before [`Self::sync_all`] drops this write.
+    /// A subsequent [`Self::crash`] before [`Self::sync_file`] or [`Self::sync_all`] drops this
+    /// write. A [`Self::crash_with_tape`] may leave a truncated prefix on disk.
     pub fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("write")?;
@@ -88,13 +108,29 @@ impl SimFs {
         Ok(())
     }
 
-    /// Atomically writes and syncs `bytes` to `path` so it survives a subsequent [`Self::crash`].
+    /// Atomically writes and syncs `bytes` to `path` so it survives any subsequent crash.
     pub fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("write_atomic")?;
         let key = normalize(path);
         state.visible.insert(key.clone(), bytes.to_vec());
         state.durable.insert(key, bytes.to_vec());
+        Ok(())
+    }
+
+    /// Renames `from` to `to` in the volatile buffer (replacing `to` if present).
+    ///
+    /// The rename becomes durable on [`Self::sync_all`].
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let mut state = self.lock();
+        state.check_fault("rename")?;
+        let src = normalize(from);
+        let dst = normalize(to);
+        let data = state
+            .visible
+            .remove(&src)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("not found: {src}")))?;
+        state.visible.insert(dst, data);
         Ok(())
     }
 
@@ -135,7 +171,23 @@ impl SimFs {
         Ok(out)
     }
 
-    /// Commits all buffered writes and removals to durable storage.
+    /// Commits buffered changes for a single `path` to durable storage.
+    pub fn sync_file(&self, path: &str) -> io::Result<()> {
+        let mut state = self.lock();
+        state.check_fault("sync_file")?;
+        let key = normalize(path);
+        match state.visible.get(&key).cloned() {
+            Some(bytes) => {
+                state.durable.insert(key, bytes);
+            }
+            None => {
+                state.durable.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits all buffered writes, renames, and removals to durable storage.
     pub fn sync_all(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("sync_all")?;
@@ -143,10 +195,69 @@ impl SimFs {
         Ok(())
     }
 
-    /// Simulates an abrupt power loss: discards all un-synced writes and restores durable state.
+    /// Simulates a clean abrupt power loss: discards all un-synced changes and restores durable
+    /// state.
     pub fn crash(&self) {
         let mut state = self.lock();
         state.visible = state.durable.clone();
+    }
+
+    /// Simulates power loss with torn writes and partial persistence driven by `tape`.
+    ///
+    /// For every path whose volatile and durable contents differ:
+    /// - A modified or newly created unsynced file may revert to durable state, persist a
+    ///   truncated prefix of its new bytes (`0..=len`), or persist completely.
+    /// - An unsynced removal may either take effect or be lost.
+    pub fn crash_with_tape(&self, tape: &mut Tape) {
+        let mut state = self.lock();
+        let paths: BTreeSet<String> = state
+            .durable
+            .keys()
+            .chain(state.visible.keys())
+            .cloned()
+            .collect();
+
+        let mut recovered = BTreeMap::new();
+        for path in paths {
+            let durable = state.durable.get(&path);
+            let visible = state.visible.get(&path);
+            if durable == visible {
+                if let Some(bytes) = durable {
+                    recovered.insert(path, bytes.clone());
+                }
+                continue;
+            }
+            match (durable, visible) {
+                (Some(old), None) => {
+                    // Unsynced deletion: either the unlink reached disk or it did not.
+                    if !tape.draw_bool().unwrap_or(false) {
+                        recovered.insert(path, old.clone());
+                    }
+                }
+                (old, Some(new_bytes)) => {
+                    // 0 = revert to old durable state, 1 = torn prefix, 2 = full new write.
+                    match tape.draw_u64(2).unwrap_or(0) {
+                        0 => {
+                            if let Some(old) = old {
+                                recovered.insert(path, old.clone());
+                            }
+                        }
+                        1 => {
+                            let max = u64::try_from(new_bytes.len()).unwrap_or(u64::MAX);
+                            let cut = usize::try_from(tape.draw_u64(max).unwrap_or(0))
+                                .unwrap_or(new_bytes.len());
+                            recovered.insert(path, new_bytes[..cut].to_vec());
+                        }
+                        _ => {
+                            recovered.insert(path, new_bytes.clone());
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        state.durable = recovered.clone();
+        state.visible = recovered;
     }
 
     /// Returns a snapshot of every live file in deterministic order.

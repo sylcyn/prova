@@ -1,9 +1,20 @@
 //! Integration tests for `prova`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use prova::{
-    Clock, Config, Entropy, Faults, Fs, Model, SimEnv, Tape, check, check_fault_points, check_tape,
-    explore, scoped,
+    Checkable, Clock, Config, Entropy, Faults, Fs, Model, RealEnv, SimEnv, Stateful, Tape, check,
+    check_enum, check_fault_points, check_stateful, check_tape, ensure, explore, scoped,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+check_enum!(Color => Color::Red, Color::Green, Color::Blue);
 
 #[test]
 fn small_domains_are_checked_exhaustively() -> Result<(), String> {
@@ -18,26 +29,62 @@ fn small_domains_are_checked_exhaustively() -> Result<(), String> {
     assert_eq!(seen, vec![false, true]);
 
     let pass = check(Config::default(), |x: u8| {
-        if x.wrapping_add(1).wrapping_sub(1) == x {
-            Ok(())
-        } else {
-            Err("wrapping arithmetic broke".to_owned())
-        }
+        ensure!(x.wrapping_add(1).wrapping_sub(1) == x, "wrapping broke");
+        Ok(())
     })
     .map_err(|e| e.to_string())?;
     assert!(pass.exhaustive);
     assert_eq!(pass.cases_run, 256);
+
+    let pass = check(Config::default(), |_c: Color| Ok(())).map_err(|e| e.to_string())?;
+    assert!(pass.exhaustive);
+    assert_eq!(pass.cases_run, 3);
+
+    let pass =
+        check(Config::default(), |_r: Result<bool, Color>| Ok(())).map_err(|e| e.to_string())?;
+    assert!(pass.exhaustive);
+    assert_eq!(pass.cases_run, 5);
+    Ok(())
+}
+
+#[test]
+fn richer_generators_and_tape_helpers_respect_bounds() -> Result<(), String> {
+    let pass = check_tape(Config::default().cases(100).seed(19), |tape| {
+        let u = tape.draw_range(10, 25).ok_or("exhausted")?;
+        ensure!((10..=25).contains(&u), "u out of range: {u}");
+
+        let i = tape.draw_i64_range(-5, 5).ok_or("exhausted")?;
+        ensure!((-5..=5).contains(&i), "i out of range: {i}");
+
+        let pick = tape.draw_one_of(&["a", "b", "c"]).ok_or("exhausted")?;
+        ensure!(["a", "b", "c"].contains(pick), "unexpected pick: {pick}");
+
+        let bytes = tape.draw_bytes(8).ok_or("exhausted")?;
+        ensure!(bytes.len() <= 8, "bytes too long");
+
+        let ascii = tape.draw_ascii(8).ok_or("exhausted")?;
+        ensure!(ascii.len() <= 8 && ascii.is_ascii(), "invalid ascii");
+
+        let fixed = <[u8; 4]>::from_tape(tape).ok_or("exhausted")?;
+        ensure!(fixed.len() == 4, "wrong array len");
+
+        let set = BTreeSet::<u8>::from_tape(tape).ok_or("exhausted")?;
+        ensure!(set.len() <= 32, "set too large");
+
+        let map = BTreeMap::<u8, bool>::from_tape(tape).ok_or("exhausted")?;
+        ensure!(map.len() <= 32, "map too large");
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    assert_eq!(pass.cases_run, 100);
     Ok(())
 }
 
 #[test]
 fn choice_tape_shrinks_failures_to_minimal_counterexample() -> Result<(), String> {
     let result = check(Config::default().cases(500).seed(42), |xs: Vec<u16>| {
-        if xs.iter().any(|&v| v >= 100) {
-            Err("found value >= 100".to_owned())
-        } else {
-            Ok(())
-        }
+        ensure!(xs.iter().all(|&v| v < 100), "found value >= 100");
+        Ok(())
     });
     let failure = result
         .err()
@@ -82,6 +129,91 @@ fn explicit_capabilities_and_crash_simulation_catch_unsynced_writes() -> Result<
         env.read("state.txt").map_err(|e| e.to_string())?,
         b"1000:v1"
     );
+    Ok(())
+}
+
+#[test]
+fn sim_fs_supports_rename_sync_file_multi_faults_and_torn_writes() -> Result<(), String> {
+    let env = SimEnv::seeded(1);
+    env.write("a.tmp", b"hello-world")
+        .map_err(|e| e.to_string())?;
+    env.fs().sync_file("a.tmp").map_err(|e| e.to_string())?;
+    env.rename("a.tmp", "a.bin").map_err(|e| e.to_string())?;
+    // Rename was not synced yet, so a clean crash reverts to `a.tmp`.
+    env.fs().crash();
+    assert!(env.exists("a.tmp"));
+    assert!(!env.exists("a.bin"));
+
+    env.rename("a.tmp", "a.bin").map_err(|e| e.to_string())?;
+    env.sync_all().map_err(|e| e.to_string())?;
+    env.fs().crash();
+    assert_eq!(
+        env.read("a.bin").map_err(|e| e.to_string())?,
+        b"hello-world"
+    );
+
+    // Torn-write crash via tape: choice 1 = torn prefix, choice 3 = cut to 3 bytes.
+    env.write("torn.bin", b"abcdef")
+        .map_err(|e| e.to_string())?;
+    let mut tape = Tape::replay(vec![1, 3]);
+    env.fs().crash_with_tape(&mut tape);
+    assert_eq!(env.read("torn.bin").map_err(|e| e.to_string())?, b"abc");
+
+    // Multi-op fault injection.
+    let next_op = env.fs().op_count();
+    env.fs().add_fail_op(next_op);
+    assert!(env.write("fail.bin", b"x").is_err());
+    env.fs().clear_faults();
+    env.write("ok.bin", b"x").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn sim_env_clock_steps_forward_and_backward_from_tape() {
+    let env = SimEnv::at(100, 1);
+    let mut forward = Tape::replay(vec![0, 50]);
+    env.step_clock_from_tape(&mut forward, 20, 100);
+    assert_eq!(env.now_ms(), 150);
+
+    let mut backward = Tape::replay(vec![1, 20]);
+    env.step_clock_from_tape(&mut backward, 50, 100);
+    assert_eq!(env.now_ms(), 130);
+}
+
+#[test]
+fn real_env_supports_clock_entropy_fs_and_no_faults() -> Result<(), String> {
+    assert!(RealEnv.now_ms() > 0);
+    assert!(!RealEnv.should_fail("anything"));
+
+    let mut buf = [0u8; 16];
+    RealEnv.fill_bytes(&mut buf);
+
+    let dir = std::env::temp_dir().join(format!("prova-real-env-{}", std::process::id()));
+    let a = dir.join("a.txt").to_string_lossy().into_owned();
+    let b = dir.join("b.txt").to_string_lossy().into_owned();
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    RealEnv.write(&a, b"first").map_err(|e| e.to_string())?;
+    assert!(RealEnv.exists(&a));
+    assert_eq!(RealEnv.read(&a).map_err(|e| e.to_string())?, b"first");
+
+    RealEnv
+        .write_atomic(&a, b"second")
+        .map_err(|e| e.to_string())?;
+    assert_eq!(RealEnv.read(&a).map_err(|e| e.to_string())?, b"second");
+
+    RealEnv.rename(&a, &b).map_err(|e| e.to_string())?;
+    assert!(!RealEnv.exists(&a));
+    assert!(RealEnv.exists(&b));
+    assert_eq!(
+        RealEnv.list_dir(&dir_str).map_err(|e| e.to_string())?.len(),
+        1
+    );
+
+    RealEnv.sync_all().map_err(|e| e.to_string())?;
+    RealEnv.remove(&b).map_err(|e| e.to_string())?;
+    assert!(!RealEnv.exists(&b));
+    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 
@@ -195,11 +327,8 @@ impl Model for CounterModel {
     }
 
     fn invariant(&self, state: &u8) -> Result<(), String> {
-        if *state == 5 {
-            Err("reached forbidden state 5".to_owned())
-        } else {
-            Ok(())
-        }
+        ensure!(*state != 5, "reached forbidden state 5");
+        Ok(())
     }
 }
 
@@ -217,5 +346,68 @@ fn model_checker_finds_shortest_counterexample_trace() -> Result<(), String> {
         violation.trace,
         vec![Action::Inc, Action::Inc, Action::Double, Action::Inc]
     );
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MapOp {
+    Set(u8, u8),
+    Get(u8),
+}
+
+struct BuggyMapOracle;
+
+impl Stateful for BuggyMapOracle {
+    type Sut = BTreeMap<u8, u8>;
+    type Reference = BTreeMap<u8, u8>;
+    type Action = MapOp;
+
+    fn init(&self) -> (BTreeMap<u8, u8>, BTreeMap<u8, u8>) {
+        (BTreeMap::new(), BTreeMap::new())
+    }
+
+    fn draw_action(&self, _reference: &BTreeMap<u8, u8>, tape: &mut Tape) -> Option<MapOp> {
+        let key = u8::try_from(tape.draw_range(0, 3)?).ok()?;
+        if tape.draw_bool()? {
+            Some(MapOp::Get(key))
+        } else {
+            Some(MapOp::Set(key, u8::try_from(tape.draw_range(0, 3)?).ok()?))
+        }
+    }
+
+    fn step(
+        &self,
+        sut: &mut BTreeMap<u8, u8>,
+        reference: &mut BTreeMap<u8, u8>,
+        action: &MapOp,
+    ) -> Result<(), String> {
+        match *action {
+            MapOp::Set(k, v) => {
+                // Deliberate bug: drops write when key == 2 and value == 2.
+                if !(k == 2 && v == 2) {
+                    sut.insert(k, v);
+                }
+                reference.insert(k, v);
+            }
+            MapOp::Get(k) => {
+                ensure!(
+                    sut.get(&k) == reference.get(&k),
+                    "mismatch for key {k}: sut={:?}, ref={:?}",
+                    sut.get(&k),
+                    reference.get(&k)
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn stateful_runner_shrinks_oracle_divergence_to_minimal_actions() -> Result<(), String> {
+    let res = check_stateful(Config::default().cases(500).seed(7), 16, &BuggyMapOracle);
+    let failure = res
+        .err()
+        .ok_or_else(|| "expected stateful oracle failure".to_owned())?;
+    assert_eq!(failure.actions, vec![MapOp::Set(2, 2), MapOp::Get(2)]);
     Ok(())
 }

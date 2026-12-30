@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::sim_fs::SimFs;
-use crate::tape::Rng64;
+use crate::tape::{Rng64, Tape};
 
 /// Time source in Unix milliseconds.
 pub trait Clock {
@@ -44,6 +44,8 @@ pub trait Fs {
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     /// Atomically replaces `path` with `bytes` and syncs it to durable storage.
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Renames `from` to `to`, replacing `to` if it already exists.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Removes the file at `path`.
     fn remove(&self, path: &str) -> io::Result<()>;
     /// Returns `true` if `path` exists.
@@ -126,6 +128,11 @@ impl Fs for RealEnv {
             return Err(err);
         }
         Ok(())
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(from, to)
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -215,6 +222,22 @@ impl SimEnv {
             });
     }
 
+    /// Steps the simulated clock by a signed offset drawn from `tape` within
+    /// `-max_back_ms..=max_forward_ms` (saturating at `0` and `u64::MAX`).
+    pub fn step_clock_from_tape(&self, tape: &mut Tape, max_back_ms: u64, max_forward_ms: u64) {
+        if max_back_ms > 0 && tape.draw_bool().unwrap_or(false) {
+            let back = tape.draw_u64(max_back_ms).unwrap_or(0);
+            let _ = self
+                .now_ms
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                    Some(now.saturating_sub(back))
+                });
+        } else {
+            let fwd = tape.draw_u64(max_forward_ms).unwrap_or(0);
+            self.advance_ms(fwd);
+        }
+    }
+
     /// Returns a handle to the in-memory crash-simulating filesystem.
     pub const fn fs(&self) -> &SimFs {
         &self.fs
@@ -275,6 +298,10 @@ impl Fs for SimEnv {
 
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         self.fs.write_atomic(path, bytes)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.fs.rename(from, to)
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
