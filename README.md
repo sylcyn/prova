@@ -23,6 +23,18 @@ checking library for Rust.
 - **Kani bridge.** Under `cfg(kani)`, `check`, `check_tape` and `check_stateful` draw symbolically
   from `kani::any()`.
 
+## Install
+
+```sh
+cargo add prova
+```
+
+Or as a dev-dependency when you only use it in tests:
+
+```sh
+cargo add --dev prova
+```
+
 ## Capabilities
 
 Prefer passing capabilities explicitly so side effects stay visible in function signatures:

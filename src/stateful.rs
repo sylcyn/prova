@@ -143,25 +143,20 @@ pub fn check_stateful<S: Stateful>(
             let case_seed = root.next_u64();
             let mut tape = Tape::random(case_seed).with_max_choices(config.max_choices);
             if let Err((initial_actions, initial_msg)) = run_once(suite, max_steps, &mut tape) {
-                let mut best_actions = initial_actions;
-                let mut best_msg = initial_msg;
                 let shrunk =
                     shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
-                        match run_once(suite, max_steps, candidate) {
-                            Ok(()) => false,
-                            Err((actions, msg)) => {
-                                best_actions = actions;
-                                best_msg = msg;
-                                true
-                            }
-                        }
+                        run_once(suite, max_steps, candidate).is_err()
                     });
+                let mut replay = Tape::replay(shrunk.clone());
+                let (actions, message) = run_once(suite, max_steps, &mut replay)
+                    .err()
+                    .unwrap_or((initial_actions, initial_msg));
                 return Err(StatefulFailure {
                     seed: case_seed,
                     choices: shrunk,
-                    actions: best_actions,
+                    actions,
                     cases_run: case + 1,
-                    message: best_msg,
+                    message,
                 });
             }
         }

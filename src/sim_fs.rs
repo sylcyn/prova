@@ -27,6 +27,8 @@ struct FsState {
     durable: BTreeMap<String, Vec<u8>>,
     /// Live visible files including uncommitted writes.
     visible: BTreeMap<String, Vec<u8>>,
+    /// Paths whose data was written via [`SimFs::write`] and has not been synced yet.
+    dirty: BTreeSet<String>,
     /// Next mutating operation index (for deterministic fault injection).
     ops: u64,
     /// Optional 0-based operation indices at which mutating calls fail with `io::Error`.
@@ -104,7 +106,9 @@ impl SimFs {
     pub fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("write")?;
-        state.visible.insert(normalize(path), bytes.to_vec());
+        let key = normalize(path);
+        state.visible.insert(key.clone(), bytes.to_vec());
+        state.dirty.insert(key);
         Ok(())
     }
 
@@ -114,13 +118,15 @@ impl SimFs {
         state.check_fault("write_atomic")?;
         let key = normalize(path);
         state.visible.insert(key.clone(), bytes.to_vec());
-        state.durable.insert(key, bytes.to_vec());
+        state.durable.insert(key.clone(), bytes.to_vec());
+        state.dirty.remove(&key);
         Ok(())
     }
 
     /// Renames `from` to `to` in the volatile buffer (replacing `to` if present).
     ///
-    /// The rename becomes durable on [`Self::sync_all`].
+    /// The rename becomes durable on [`Self::sync_all`]. If `from` was already synced via
+    /// [`Self::sync_file`], its payload will not be torn by [`Self::crash_with_tape`].
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("rename")?;
@@ -130,6 +136,12 @@ impl SimFs {
             .visible
             .remove(&src)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("not found: {src}")))?;
+        let was_dirty = state.dirty.remove(&src);
+        if was_dirty {
+            state.dirty.insert(dst.clone());
+        } else {
+            state.dirty.remove(&dst);
+        }
         state.visible.insert(dst, data);
         Ok(())
     }
@@ -139,6 +151,7 @@ impl SimFs {
         let mut state = self.lock();
         state.check_fault("remove")?;
         let key = normalize(path);
+        state.dirty.remove(&key);
         state
             .visible
             .remove(&key)
@@ -176,6 +189,7 @@ impl SimFs {
         let mut state = self.lock();
         state.check_fault("sync_file")?;
         let key = normalize(path);
+        state.dirty.remove(&key);
         match state.visible.get(&key).cloned() {
             Some(bytes) => {
                 state.durable.insert(key, bytes);
@@ -192,6 +206,7 @@ impl SimFs {
         let mut state = self.lock();
         state.check_fault("sync_all")?;
         state.durable = state.visible.clone();
+        state.dirty.clear();
         Ok(())
     }
 
@@ -200,13 +215,16 @@ impl SimFs {
     pub fn crash(&self) {
         let mut state = self.lock();
         state.visible = state.durable.clone();
+        state.dirty.clear();
     }
 
     /// Simulates power loss with torn writes and partial persistence driven by `tape`.
     ///
     /// For every path whose volatile and durable contents differ:
-    /// - A modified or newly created unsynced file may revert to durable state, persist a
-    ///   truncated prefix of its new bytes (`0..=len`), or persist completely.
+    /// - A file with unsynced writes may revert to durable state, persist a truncated prefix of
+    ///   its new bytes (`0..=len`), or persist completely.
+    /// - An already-synced file moved by an unsynced rename either reverts or persists intact
+    ///   (never torn).
     /// - An unsynced removal may either take effect or be lost.
     pub fn crash_with_tape(&self, tape: &mut Tape) {
         let mut state = self.lock();
@@ -234,8 +252,8 @@ impl SimFs {
                         recovered.insert(path, old.clone());
                     }
                 }
-                (old, Some(new_bytes)) => {
-                    // 0 = revert to old durable state, 1 = torn prefix, 2 = full new write.
+                (old, Some(new_bytes)) if state.dirty.contains(&path) => {
+                    // Unsynced data write: 0 = revert, 1 = torn prefix, 2 = full new write.
                     match tape.draw_u64(2).unwrap_or(0) {
                         0 => {
                             if let Some(old) = old {
@@ -253,9 +271,18 @@ impl SimFs {
                         }
                     }
                 }
+                (old, Some(new_bytes)) => {
+                    // Already-synced payload placed via unsynced rename: either persists or reverts.
+                    if tape.draw_bool().unwrap_or(false) {
+                        recovered.insert(path, new_bytes.clone());
+                    } else if let Some(old) = old {
+                        recovered.insert(path, old.clone());
+                    }
+                }
                 (None, None) => {}
             }
         }
+        state.dirty.clear();
         state.durable = recovered.clone();
         state.visible = recovered;
     }

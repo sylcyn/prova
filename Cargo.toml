@@ -7,7 +7,9 @@ rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/sylcyn/prova"
 readme = "README.md"
-publish = false
+keywords = ["testing", "property-testing", "model-checking", "simulation", "verification"]
+categories = ["development-tools::testing", "simulation"]
+include = ["/src", "/examples", "/tests", "/LICENSE", "/README.md", "/clippy.toml"]
 
 [dependencies]
 

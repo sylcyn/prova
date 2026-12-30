@@ -411,3 +411,89 @@ fn stateful_runner_shrinks_oracle_divergence_to_minimal_actions() -> Result<(), 
     assert_eq!(failure.actions, vec![MapOp::Set(2, 2), MapOp::Get(2)]);
     Ok(())
 }
+
+#[test]
+fn shrunk_failure_message_matches_replayed_choices() -> Result<(), String> {
+    let prop = |tape: &mut Tape| -> Result<(), String> {
+        let Some(first) = tape.draw_u64(10) else {
+            return Ok(());
+        };
+        if first >= 2 {
+            return Err(format!("bad-value:{first}"));
+        }
+        Ok(())
+    };
+
+    let res = check_tape(Config::default().cases(100).seed(1), prop);
+    let failure = res.err().ok_or_else(|| "expected failure".to_owned())?;
+    assert_eq!(failure.choices, vec![2]);
+    assert_eq!(failure.message, "bad-value:2");
+
+    let mut replay = Tape::replay(failure.choices);
+    assert_eq!(prop(&mut replay).err().as_deref(), Some("bad-value:2"));
+    Ok(())
+}
+
+#[test]
+fn synced_then_renamed_file_is_never_torn_on_crash() -> Result<(), String> {
+    let pass = check_tape(Config::default().cases(200).seed(77), |tape| {
+        let env = SimEnv::seeded(1);
+        env.write_atomic("state.bin", b"old-complete")
+            .map_err(|e| e.to_string())?;
+        env.write("state.tmp", b"new-complete")
+            .map_err(|e| e.to_string())?;
+        env.fs().sync_file("state.tmp").map_err(|e| e.to_string())?;
+        env.rename("state.tmp", "state.bin")
+            .map_err(|e| e.to_string())?;
+        env.fs().crash_with_tape(tape);
+        let bytes = env.read("state.bin").map_err(|e| e.to_string())?;
+        ensure!(
+            bytes == b"old-complete" || bytes == b"new-complete",
+            "synced rename was torn: {bytes:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    assert_eq!(pass.cases_run, 200);
+    Ok(())
+}
+
+#[test]
+fn real_env_write_atomic_is_safe_under_concurrent_threads() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("prova-atomic-{}", std::process::id()));
+    let path = dir.join("shared.txt").to_string_lossy().into_owned();
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|id| {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for iter in 0..10 {
+                        let body = format!("t{id}-{iter}");
+                        // On Windows, concurrent renames into the same target can transiently fail
+                        // with PermissionDenied while another rename commits; temp file creation
+                        // itself must never collide.
+                        if let Err(err) = RealEnv.write_atomic(&target, body.as_bytes())
+                            && err.kind() != std::io::ErrorKind::PermissionDenied
+                        {
+                            return Err(err.to_string());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("thread panicked".to_owned()))
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    assert!(RealEnv.exists(&path));
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}

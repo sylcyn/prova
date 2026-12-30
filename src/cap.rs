@@ -105,29 +105,51 @@ impl Fs for RealEnv {
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write as _;
 
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let dest = Path::new(path);
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = format!("{path}.prova-tmp-{}", std::process::id());
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        let res = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(err) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
+
+        let pid = std::process::id();
+        let mut last_err = None;
+        for attempt in 0..32u32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".prova-tmp-{pid}-{seq}-{attempt}"));
+            let mut file = match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let res = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            if let Err(err) = std::fs::rename(&tmp, dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            #[cfg(unix)]
+            {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            return Ok(());
         }
-        if let Err(err) = std::fs::rename(&tmp, dest) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -149,8 +171,10 @@ impl Fs for RealEnv {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if let Some(text) = entry.path().to_str() {
-                entries.push(text.to_owned());
+            if entry.file_type()?.is_file()
+                && let Some(text) = entry.path().to_str()
+            {
+                entries.push(text.replace('\\', "/"));
             }
         }
         entries.sort();

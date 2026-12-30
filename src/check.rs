@@ -186,22 +186,17 @@ pub fn check_tape(
             let case_seed = root.next_u64();
             let mut tape = Tape::random(case_seed).with_max_choices(config.max_choices);
             if let Err(initial_msg) = prop(&mut tape) {
-                let mut best_msg = initial_msg;
                 let shrunk =
                     shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
-                        match prop(candidate) {
-                            Ok(()) => false,
-                            Err(msg) => {
-                                best_msg = msg;
-                                true
-                            }
-                        }
+                        prop(candidate).is_err()
                     });
+                let mut replay = Tape::replay(shrunk.clone());
+                let message = prop(&mut replay).err().unwrap_or(initial_msg);
                 return Err(Failure {
                     seed: case_seed,
                     choices: shrunk,
                     cases_run: case + 1,
-                    message: best_msg,
+                    message,
                 });
             }
         }
