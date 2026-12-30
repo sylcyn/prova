@@ -125,7 +125,7 @@ impl SimFs {
 
     /// Renames `from` to `to` in the volatile buffer (replacing `to` if present).
     ///
-    /// The rename becomes durable on [`Self::sync_all`]. If `from` was already synced via
+    /// The rename becomes durable once both names are synced with [`Self::sync_file`]. If `from` was already synced via
     /// [`Self::sync_file`], its payload will not be torn by [`Self::crash_with_tape`].
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.lock();
@@ -184,7 +184,7 @@ impl SimFs {
         Ok(out)
     }
 
-    /// Commits buffered changes for a single `path` to durable storage.
+    /// Commits the current state of `path` to durable storage: its bytes, or that it is gone.
     pub fn sync_file(&self, path: &str) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("sync_file")?;

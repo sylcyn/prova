@@ -7,7 +7,7 @@
 //!   [`RealEnv`] for production and [`SimEnv`] for deterministic tests, plus an optional
 //!   thread-local [`scoped::provide`] layer.
 //! - **Crash-simulating virtual filesystem** ([`SimFs`]) separating buffered writes and renames
-//!   from durable `sync_all` state, with both clean (`crash`) and torn-write (`crash_with_tape`)
+//!   from durable `sync_file` state, with both clean (`crash`) and torn-write (`crash_with_tape`)
 //!   power-loss simulation.
 //! - **Choice-tape verification** ([`check()`], [`check_tape`]) with automatic small-domain
 //!   exhaustive search, universal shrinking, and a `cfg(kani)` symbolic bridge.
@@ -20,6 +20,7 @@ pub mod cap;
 pub mod check;
 pub mod domain;
 pub mod model;
+mod panics;
 #[cfg(kani)]
 mod proofs;
 pub mod sim_fs;

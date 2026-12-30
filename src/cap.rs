@@ -4,10 +4,10 @@
 //! Prefer passing capabilities explicitly in function signatures (`env: &(impl Clock + Fs)`). Use
 //! [`scoped::provide`] when threading a capability parameter through a call stack is impractical.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -40,21 +40,23 @@ pub trait Entropy {
 pub trait Fs {
     /// Reads the entire file at `path`.
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
-    /// Writes `bytes` to `path` (may be buffered until [`Self::sync_all`]).
+    /// Writes `bytes` to `path` (may be buffered until [`Self::sync_file`]).
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     /// Atomically replaces `path` with `bytes` and syncs it to durable storage.
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     /// Renames `from` to `to`, replacing `to` if it already exists.
+    ///
+    /// A crash can undo this until both names are synced with [`Self::sync_file`].
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
-    /// Removes the file at `path`.
+    /// Removes the file at `path`. A crash can undo this until [`Self::sync_file`].
     fn remove(&self, path: &str) -> io::Result<()>;
     /// Returns `true` if `path` exists.
     fn exists(&self, path: &str) -> bool;
     /// Lists files under `dir` in deterministic sorted order.
     fn list_dir(&self, dir: &str) -> io::Result<Vec<String>>;
-    /// Flushes buffered writes for a single `path` to durable storage.
+    /// Makes the current state of `path` durable: its bytes and name, or that it is gone.
     fn sync_file(&self, path: &str) -> io::Result<()>;
-    /// Flushes buffered writes to durable storage.
+    /// Does the same as [`Self::sync_file`] for everything that was changed through this capability.
     fn sync_all(&self) -> io::Result<()>;
 }
 
@@ -64,7 +66,64 @@ pub trait Faults {
     fn should_fail(&self, point: &'static str) -> bool;
 }
 
+/// The directory that holds `path`.
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Makes the name of `path` durable. Only Unix needs this and lets a directory be synced.
+fn sync_name(path: &Path) -> io::Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    match std::fs::File::open(parent(path)) {
+        Ok(dir) => dir.sync_all(),
+        // The name is gone together with its directory.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Makes the bytes and the name of `path` durable, or that it is gone.
+fn sync_path(path: &Path) -> io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.sync_all()?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    sync_name(path)
+}
+
+/// What [`RealEnv`] has changed and not synced yet, for [`Fs::sync_all`]. Locked during a sync, so that
+/// nobody else reports success before it is done.
+fn unsynced() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    static PATHS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    PATHS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes a change. Comes after it, or a sync in between would forget it, and also if it failed, because
+/// part of it may have been made.
+fn note(path: &str) -> io::Result<()> {
+    unsynced().insert(std::path::absolute(path)?);
+    Ok(())
+}
+
+/// Creates the directories above `path`, so that a crash cannot take a synced file's directory.
+fn create_parents(path: &Path) -> io::Result<()> {
+    let dir = parent(path);
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+        .collect();
+    std::fs::create_dir_all(dir)?;
+    missing.into_iter().try_for_each(sync_name)
+}
+
 /// Production environment backed directly by `std::time` and `std::fs`.
+///
+/// It remembers the name of every file that it changed until that is synced, for [`Fs::sync_all`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealEnv;
 
@@ -95,12 +154,10 @@ impl Fs for RealEnv {
 
     #[allow(clippy::disallowed_methods)]
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        if let Some(parent) = Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, bytes)
+        create_parents(Path::new(path))?;
+        let result = std::fs::write(path, bytes);
+        note(path)?;
+        result
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -110,19 +167,13 @@ impl Fs for RealEnv {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
         let dest = Path::new(path);
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if parent != Path::new(".") {
-            std::fs::create_dir_all(parent)?;
-        }
+        create_parents(dest)?;
 
         let pid = std::process::id();
         let mut last_err = None;
         for attempt in 0..32u32 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent.join(format!(".prova-tmp-{pid}-{seq}-{attempt}"));
+            let tmp = parent(dest).join(format!(".prova-tmp-{pid}-{seq}-{attempt}"));
             let mut file = match std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -145,23 +196,24 @@ impl Fs for RealEnv {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err);
             }
-            #[cfg(unix)]
-            {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
-            return Ok(());
+            return sync_name(dest);
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
 
     #[allow(clippy::disallowed_methods)]
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        std::fs::rename(from, to)
+        let result = std::fs::rename(from, to);
+        note(from)?;
+        note(to)?;
+        result
     }
 
     #[allow(clippy::disallowed_methods)]
     fn remove(&self, path: &str) -> io::Result<()> {
-        std::fs::remove_file(path)
+        let result = std::fs::remove_file(path);
+        note(path)?;
+        result
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -184,13 +236,19 @@ impl Fs for RealEnv {
     }
 
     fn sync_file(&self, path: &str) -> io::Result<()> {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .sync_all()
+        let path = std::path::absolute(path)?;
+        let mut paths = unsynced();
+        sync_path(&path)?;
+        paths.remove(&path);
+        Ok(())
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        let mut paths = unsynced();
+        while let Some(path) = paths.first() {
+            sync_path(path)?;
+            paths.pop_first();
+        }
         Ok(())
     }
 }
@@ -431,5 +489,42 @@ pub mod scoped {
             Some(env) => f(&env),
             None => f(&RealEnv),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Other tests in this program do not use [`RealEnv`].
+    #[test]
+    fn sync_all_syncs_what_was_changed_and_keeps_what_failed() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("prova-sync-{}", std::process::id()));
+        // A run that failed may have left it behind.
+        drop(std::fs::remove_dir_all(&dir));
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let noted = || unsynced().len();
+        RealEnv.write(&path("a"), b"a")?;
+        RealEnv.write(&path("b"), b"b")?;
+        RealEnv.rename(&path("b"), &path("c"))?;
+        assert_eq!(noted(), 3);
+        RealEnv.sync_file(&path("a"))?;
+        assert_eq!(noted(), 2);
+        RealEnv.write_atomic(&path("d"), b"d")?;
+        assert_eq!(noted(), 2, "already durable");
+        RealEnv.sync_all()?;
+        assert_eq!(noted(), 0);
+
+        // Something that is no file cannot be synced as one.
+        std::fs::create_dir(dir.join("e"))?;
+        unsynced().extend([dir.join("e"), dir.join("f")]);
+        assert!(RealEnv.sync_all().is_err());
+        assert_eq!(noted(), 2);
+        assert!(RealEnv.sync_file(&path("e")).is_err());
+        assert_eq!(noted(), 2);
+        std::fs::remove_dir_all(&dir)?;
+        RealEnv.sync_all()?;
+        assert_eq!(noted(), 0);
+        Ok(())
     }
 }

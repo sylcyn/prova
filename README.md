@@ -13,10 +13,10 @@ checking library for Rust.
 - **Zero dependencies.** Pure `std`, fast builds, reproducible across targets.
 - **Explicit capabilities.** Pass `Clock`, `Entropy`, `Fs` and `Faults` in signatures, or install a
   scoped simulation with `scoped::provide`.
-- **Crash-aware simulation.** `SimFs` separates buffered writes and renames from durable `sync_all`
+- **Crash-aware simulation.** `SimFs` separates buffered writes and renames from durable `sync_file`
   state, with clean (`crash`) and torn-write (`crash_with_tape`) power-loss simulation.
 - **Choice-tape shrinking.** One universal shrinker minimizes generated inputs, schedules, clock
-  jumps and injected faults together.
+  jumps and injected faults together. It also shrinks failures of `assert!` and other panics.
 - **Stateful & finite-state checking.** `check_stateful` shrinks failing action sequences against a
   reference oracle, and `explore` runs breadth-first search over a `Model` to find the shortest
   counterexample trace.
@@ -34,6 +34,8 @@ Or as a dev-dependency when you only use it in tests:
 ```sh
 cargo add --dev prova
 ```
+
+It needs Rust 1.95 or later.
 
 ## Capabilities
 
@@ -56,6 +58,9 @@ save_record(&sim, b"data")?;
 sim.fs().crash();
 assert!(sim.exists("record-1000.bin"));
 ```
+
+A write, rename or removal survives a crash once you call `sync_file` for each name that it changed, or
+`sync_all` for everything. `write_atomic` needs no further call.
 
 When threading a capability parameter through a call stack is impractical, use `scoped::provide`:
 
@@ -86,7 +91,7 @@ check(Config::default(), |xs: Vec<u16>| {
 
 Small finite domains (`bool`, `u8`, `i8`, `Option<bool>`, enums via `check_enum!`, ...) are checked
 exhaustively. Larger domains use a seeded choice tape and shrink any failure to a minimal
-reproducible choice sequence.
+reproducible choice sequence. A check that never got to check anything fails instead of passing.
 
 For stateful protocols and crash recovery, implement `Model` and call `explore(&model, max_states)`
 for breadth-first shortest traces, or implement `Stateful` and call `check_stateful` to shrink

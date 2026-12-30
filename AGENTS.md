@@ -52,6 +52,10 @@ Explain the choice, recommend one and ask. Do not decide these silently:
 ## Write good checks
 
 - Express invariants with `ensure!`, returning clear failure messages that include the state values.
+  `assert!` works too, also inside the code under test. Create state inside the closure, so that a panic
+  cannot leave it half changed for the next case.
+- After a `rename`, call `sync_file` for the new and the old name, and after a `remove` for the removed
+  one. `sync_all` covers everything that was changed.
 - Prefer explicit capabilities (`env: &(impl Clock + Fs)`) over `scoped::provide` for new code.
 - Keep `Config::seed` fixed in tests so failures reproduce identically across machines and runs.
 - When `check` or `check_stateful` fails, save the shrunk `choices` vector as a targeted regression
@@ -96,5 +100,5 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 Also run the examples (`cargo run --example capabilities`, `properties`, `crash_recovery`,
-`model_checking`). If you change `src/tape.rs`, `src/check.rs` or `src/stateful.rs`, run
-`cargo kani` on `src/proofs.rs` as well.
+`model_checking`), and the tests with the `rust-version` in `Cargo.toml`. If you change `src/tape.rs`,
+`src/check.rs` or `src/stateful.rs`, run `cargo kani` on `src/proofs.rs` as well.

@@ -6,6 +6,8 @@
 use core::fmt;
 use std::collections::{BTreeSet, VecDeque};
 
+use crate::panics::caught;
+
 /// Finite-state transition system to verify with [`explore`].
 pub trait Model {
     /// Complete state of the system under verification.
@@ -22,7 +24,7 @@ pub trait Model {
     /// Applies `action` to `state` and returns the next state.
     fn step(&self, state: &Self::State, action: &Self::Action) -> Self::State;
 
-    /// Checks whether `state` satisfies all invariants.
+    /// Checks whether `state` satisfies all invariants. A panic, such as from `assert!`, means no.
     fn invariant(&self, state: &Self::State) -> Result<(), String>;
 }
 
@@ -109,7 +111,7 @@ pub fn explore<M: Model>(
         if !visited.insert(initial.clone()) {
             continue;
         }
-        if let Err(message) = model.invariant(&initial) {
+        if let Err(message) = caught(|| model.invariant(&initial)) {
             return Err(ModelViolation {
                 initial: initial.clone(),
                 trace: Vec::new(),
@@ -141,7 +143,7 @@ pub fn explore<M: Model>(
                 parent: Some(current_idx),
                 action: Some(action),
             });
-            if let Err(message) = model.invariant(&next) {
+            if let Err(message) = caught(|| model.invariant(&next)) {
                 let (initial, trace) = reconstruct(&nodes, next_idx);
                 return Err(ModelViolation {
                     initial,

@@ -9,6 +9,7 @@
 use core::fmt;
 
 use crate::check::{Config, Pass};
+use crate::panics::caught;
 use crate::tape::{Tape, shrink_choices};
 
 /// Stateful system under test paired with a reference oracle.
@@ -81,34 +82,39 @@ fn run_once<S: Stateful>(
     suite: &S,
     max_steps: usize,
     tape: &mut Tape,
-) -> Result<(), (Vec<S::Action>, String)> {
-    let (mut sut, mut reference) = suite.init().map_err(|msg| (Vec::new(), msg))?;
-    if let Err(msg) = suite.check_invariant(&sut, &reference) {
+) -> Result<usize, (Vec<S::Action>, String)> {
+    let (mut sut, mut reference) = caught(|| suite.init()).map_err(|msg| (Vec::new(), msg))?;
+    if let Err(msg) = caught(|| suite.check_invariant(&sut, &reference)) {
         return Err((Vec::new(), msg));
     }
     let max_u64 = u64::try_from(max_steps).unwrap_or(u64::MAX);
     let Some(step_count) = tape.draw_u64(max_u64).and_then(|n| usize::try_from(n).ok()) else {
-        return Ok(());
+        return Ok(0);
     };
 
     let mut applied = Vec::with_capacity(step_count);
     for _ in 0..step_count {
-        let Some(action) = suite.draw_action(&reference, tape) else {
-            break;
+        let action = match caught(|| Ok(suite.draw_action(&reference, tape))) {
+            Ok(Some(action)) => action,
+            Ok(None) => break,
+            Err(msg) => return Err((applied, msg)),
         };
         applied.push(action.clone());
-        if let Err(msg) = suite.step(&mut sut, &mut reference, &action) {
+        if let Err(msg) = caught(|| suite.step(&mut sut, &mut reference, &action)) {
             return Err((applied, msg));
         }
-        if let Err(msg) = suite.check_invariant(&sut, &reference) {
+        if let Err(msg) = caught(|| suite.check_invariant(&sut, &reference)) {
             return Err((applied, msg));
         }
     }
-    Ok(())
+    Ok(applied.len())
 }
 
 /// Runs `config.cases` randomized action sequences of up to `max_steps` actions against `suite`,
-/// shrinking any failure to a minimal reproducible action sequence.
+/// shrinking any failure to a minimal reproducible action sequence. A panic, such as from `assert!`, is
+/// a failure too.
+///
+/// It fails if no case could draw an action, unless `max_steps` is 0.
 ///
 /// Under `cfg(kani)`, executes once symbolically with a symbolic [`Tape`].
 pub fn check_stateful<S: Stateful>(
@@ -139,10 +145,13 @@ pub fn check_stateful<S: Stateful>(
         use crate::tape::Rng64;
 
         let mut root = Rng64::seeded(config.seed);
+        let mut steps = 0usize;
         for case in 0..config.cases {
             let case_seed = root.next_u64();
             let mut tape = Tape::random(case_seed).with_max_choices(config.max_choices);
-            if let Err((initial_actions, initial_msg)) = run_once(suite, max_steps, &mut tape) {
+            let result = run_once(suite, max_steps, &mut tape);
+            steps = steps.saturating_add(*result.as_ref().unwrap_or(&0));
+            if let Err((initial_actions, initial_msg)) = result {
                 let shrunk =
                     shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
                         run_once(suite, max_steps, candidate).is_err()
@@ -159,6 +168,15 @@ pub fn check_stateful<S: Stateful>(
                     message,
                 });
             }
+        }
+        if steps == 0 && max_steps > 0 {
+            return Err(StatefulFailure {
+                seed: config.seed,
+                choices: Vec::new(),
+                actions: Vec::new(),
+                cases_run: config.cases,
+                message: "nothing was checked: no case could draw an action".to_owned(),
+            });
         }
         Ok(Pass {
             cases_run: config.cases,

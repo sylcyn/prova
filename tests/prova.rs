@@ -190,8 +190,13 @@ fn sim_fs_supports_rename_sync_file_multi_faults_and_torn_writes() -> Result<(),
     assert!(!env.exists("a.bin"));
 
     env.rename("a.tmp", "a.bin").map_err(|e| e.to_string())?;
-    env.sync_all().map_err(|e| e.to_string())?;
+    env.sync_file("a.bin").map_err(|e| e.to_string())?;
     env.fs().crash();
+    assert!(env.exists("a.tmp"), "the old name was not synced");
+    env.remove("a.tmp").map_err(|e| e.to_string())?;
+    env.sync_file("a.tmp").map_err(|e| e.to_string())?;
+    env.fs().crash();
+    assert!(!env.exists("a.tmp"));
     assert_eq!(
         env.read("a.bin").map_err(|e| e.to_string())?,
         b"hello-world"
@@ -256,9 +261,17 @@ fn real_env_supports_clock_entropy_fs_and_no_faults() -> Result<(), String> {
         1
     );
 
-    RealEnv.sync_all().map_err(|e| e.to_string())?;
+    RealEnv.sync_file(&b).map_err(|e| e.to_string())?;
     RealEnv.remove(&b).map_err(|e| e.to_string())?;
+    // Makes the removal durable, as in the simulation.
+    RealEnv.sync_file(&b).map_err(|e| e.to_string())?;
     assert!(!RealEnv.exists(&b));
+
+    let deep = dir.join("x/y/z.txt").to_string_lossy().into_owned();
+    RealEnv
+        .write_atomic(&deep, b"deep")
+        .map_err(|e| e.to_string())?;
+    assert_eq!(RealEnv.read(&deep).map_err(|e| e.to_string())?, b"deep");
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
@@ -285,6 +298,9 @@ fn scoped_provide_stacks_and_restores_previous_environment() {
 #[test]
 fn fault_point_sweep_checks_every_failure_path() -> Result<(), String> {
     fn commit(env: &(impl Fs + Faults)) -> Result<(), String> {
+        if env.should_fail("before_write") {
+            return Ok(());
+        }
         env.write_atomic("data.bin", b"ok")
             .map_err(|e| e.to_string())?;
         if env.should_fail("after_write") {
@@ -299,6 +315,14 @@ fn fault_point_sweep_checks_every_failure_path() -> Result<(), String> {
         .ok_or_else(|| "expected fault point failure".to_owned())?;
     assert!(failure.message.contains("after_write"));
     assert_eq!(failure.cases_run, 3);
+
+    let failure = check_fault_points(99, &["befroe_write"], commit)
+        .err()
+        .ok_or_else(|| "a misspelt point passed".to_owned())?;
+    assert_eq!(
+        failure.message,
+        "fault point `befroe_write`: was never reached"
+    );
     Ok(())
 }
 
@@ -570,5 +594,123 @@ fn real_env_write_atomic_is_safe_under_concurrent_threads() -> Result<(), String
     }
     assert!(RealEnv.exists(&path));
     let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn a_panic_is_shrunk_like_any_other_failure() -> Result<(), String> {
+    let config = Config::default();
+    let failure = check(config, |x: u32| {
+        assert!(x < 1_000, "{x} is too large");
+        Ok(())
+    })
+    .err()
+    .ok_or_else(|| "expected a failure".to_owned())?;
+    assert_eq!(failure.choices, vec![1_000]);
+    assert!(failure.message.contains("prova.rs:"), "{failure}");
+    assert!(failure.message.ends_with("1000 is too large"), "{failure}");
+
+    // Also in an exhaustive check, on a tape, at a fault point and passed on from another thread.
+    let small = check(config, |x: u8| {
+        assert!(x != 7);
+        Ok(())
+    });
+    assert_eq!(small.err().map(|f| f.choices), Some(vec![7]));
+    let tape = check_tape(config, |tape| {
+        assert!(tape.draw_u64(100) < Some(5));
+        Ok(())
+    });
+    assert_eq!(tape.err().map(|f| f.choices), Some(vec![5]));
+    let fault = check_fault_points(1, &["disk"], |env| {
+        assert!(!env.should_fail("disk"), "disk failed");
+        Ok(())
+    });
+    assert!(fault.is_err_and(|f| f.message.ends_with("disk failed")));
+    let other = check(config, |(): ()| std::panic::resume_unwind(Box::new(5)));
+    assert_eq!(other.err().map(|f| f.message).as_deref(), Some("panicked"));
+    Ok(())
+}
+
+struct PanickingCounter;
+
+impl Stateful for PanickingCounter {
+    type Sut = u8;
+    type Reference = ();
+    type Action = bool;
+
+    fn init(&self) -> Result<(u8, ()), String> {
+        Ok((0, ()))
+    }
+
+    fn draw_action(&self, _reference: &(), tape: &mut Tape) -> Option<bool> {
+        tape.draw_bool()
+    }
+
+    fn step(&self, sut: &mut u8, _reference: &mut (), up: &bool) -> Result<(), String> {
+        *sut += u8::from(*up);
+        assert!(*sut < 3, "counted to 3");
+        Ok(())
+    }
+}
+
+impl Model for PanickingCounter {
+    type State = u8;
+    type Action = bool;
+
+    fn init(&self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn actions(&self, _state: &u8) -> Vec<bool> {
+        vec![false, true]
+    }
+
+    fn step(&self, state: &u8, up: &bool) -> u8 {
+        state + u8::from(*up)
+    }
+
+    fn invariant(&self, state: &u8) -> Result<(), String> {
+        assert!(*state < 3, "counted to 3");
+        Ok(())
+    }
+}
+
+#[test]
+fn a_panic_keeps_the_actions_that_led_to_it() -> Result<(), String> {
+    let failure = check_stateful(Config::default(), 20, &PanickingCounter)
+        .err()
+        .ok_or_else(|| "expected a failure".to_owned())?;
+    assert_eq!(failure.actions, vec![true; 3]);
+    assert!(failure.message.ends_with("counted to 3"), "{failure}");
+
+    let violation = explore(&PanickingCounter, 100)
+        .err()
+        .ok_or_else(|| "expected a violation".to_owned())?;
+    assert_eq!(violation.trace, vec![true; 3]);
+    Ok(())
+}
+
+#[test]
+fn a_check_that_checked_nothing_does_not_pass() -> Result<(), String> {
+    // Eight choices are needed, but there are only three.
+    let mut reached = 0;
+    let result = check(Config::default().max_choices(3), |_: [u8; 8]| {
+        reached += 1;
+        Ok(())
+    });
+    assert_eq!(reached, 0);
+    assert!(result.is_err_and(|f| f.message.contains("nothing was checked")));
+    assert!(check_tape(Config::default().cases(0), |_| Ok(())).is_err());
+    assert!(check_stateful(Config::default().max_choices(1), 5, &PanickingCounter).is_err());
+
+    // Only cases that were checked count.
+    let mut reached = 0;
+    let pass = check(Config::default().max_choices(8), |_: Vec<u16>| {
+        reached += 1;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    assert_eq!(pass.cases_run, reached);
+    assert!((1..200).contains(&reached), "{reached}");
     Ok(())
 }

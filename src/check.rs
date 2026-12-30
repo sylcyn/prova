@@ -5,6 +5,7 @@ use core::fmt;
 
 use crate::cap::SimEnv;
 use crate::domain::Checkable;
+use crate::panics::caught;
 use crate::tape::{Rng64, Tape, shrink_choices};
 
 /// Configuration for [`check`] and [`check_tape`].
@@ -74,7 +75,8 @@ impl Config {
 /// Outcome of a passing verification run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pass {
-    /// Number of cases checked.
+    /// Number of cases checked. Does not count those that [`check`] had to skip because no value
+    /// could be drawn.
     pub cases_run: usize,
     /// `true` when the entire finite domain was checked exhaustively.
     pub exhaustive: bool,
@@ -109,7 +111,10 @@ impl std::error::Error for Failure {}
 ///
 /// When `T::exhaustive()` returns a domain within `config.exhaustive_limit`, every value is tested
 /// exhaustively. Otherwise, `config.cases` seeded runs execute and any failure is shrunk to a
-/// minimal choice tape.
+/// minimal choice tape. A panic, such as from `assert!`, is a failure too. Create state inside `prop`,
+/// so that a panic cannot leave it half changed for the next case.
+///
+/// It fails if no value could be drawn at all, for example because `config.max_choices` is too low.
 ///
 /// Under `cfg(kani)`, draws one symbolic value from `kani::any()` and checks `prop` once.
 pub fn check<T: Checkable>(
@@ -119,14 +124,13 @@ pub fn check<T: Checkable>(
     #[cfg(kani)]
     {
         let mut tape = Tape::symbolic().with_max_choices(config.max_choices);
-        if let Some(value) = T::from_tape(&mut tape) {
-            prop(value).map_err(|message| Failure {
-                seed: 0,
-                choices: tape.into_recorded(),
-                cases_run: 1,
-                message,
-            })?;
-        }
+        let result = T::from_tape(&mut tape).map_or_else(|| Err(NOTHING.to_owned()), prop);
+        result.map_err(|message| Failure {
+            seed: 0,
+            choices: tape.into_recorded(),
+            cases_run: 1,
+            message,
+        })?;
         return Ok(Pass {
             cases_run: 1,
             exhaustive: true,
@@ -140,7 +144,7 @@ pub fn check<T: Checkable>(
         {
             let total = all.len();
             for (idx, value) in all.into_iter().enumerate() {
-                if let Err(message) = prop(value) {
+                if let Err(message) = caught(|| prop(value)) {
                     return Err(Failure {
                         seed: 0,
                         choices: vec![u64::try_from(idx).unwrap_or(u64::MAX)],
@@ -155,16 +159,64 @@ pub fn check<T: Checkable>(
             });
         }
 
-        check_tape(config, |tape| {
-            let Some(value) = T::from_tape(tape) else {
-                return Ok(());
-            };
-            prop(value)
+        run_cases(config, |tape| {
+            T::from_tape(tape).map_or(Ok(false), |value| prop(value).map(|()| true))
         })
     }
 }
 
+const NOTHING: &str = "nothing was checked: no case ran, or `max_choices` is too low";
+
+/// Runs seeded cases. `prop` returns false for one that had nothing to check.
+#[cfg(not(kani))]
+fn run_cases(
+    config: Config,
+    mut prop: impl FnMut(&mut Tape) -> Result<bool, String>,
+) -> Result<Pass, Failure> {
+    let mut root = Rng64::seeded(config.seed);
+    let mut cases_run = 0;
+    for _ in 0..config.cases {
+        let seed = root.next_u64();
+        let mut tape = Tape::random(seed).with_max_choices(config.max_choices);
+        match caught(|| prop(&mut tape)) {
+            Ok(checked) => cases_run += usize::from(checked),
+            Err(first) => {
+                let choices =
+                    shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
+                        caught(|| prop(candidate)).is_err()
+                    });
+                let mut replay = Tape::replay(choices.clone());
+                let message = caught(|| prop(&mut replay)).err().unwrap_or(first);
+                return Err(Failure {
+                    seed,
+                    choices,
+                    cases_run: cases_run + 1,
+                    message,
+                });
+            }
+        }
+    }
+    if cases_run == 0 {
+        return Err(Failure {
+            seed: config.seed,
+            choices: Vec::new(),
+            cases_run,
+            message: NOTHING.to_owned(),
+        });
+    }
+    Ok(Pass {
+        cases_run,
+        exhaustive: false,
+    })
+}
+
 /// Verifies `prop` driven directly by a [`Tape`], shrinking any failing choice sequence.
+///
+/// A panic, such as from `assert!`, is a failure too. Create state inside `prop`, so that a panic cannot
+/// leave it half changed for the next case.
+///
+/// A draw returns `None` once the tape has given `config.max_choices`. A case that then returns
+/// `Ok` without checking anything still counts, so leave enough room.
 ///
 /// Under `cfg(kani)`, runs once with a symbolic [`Tape`] backed by `kani::any()`.
 pub fn check_tape(
@@ -188,41 +240,21 @@ pub fn check_tape(
 
     #[cfg(not(kani))]
     {
-        let mut root = Rng64::seeded(config.seed);
-        for case in 0..config.cases {
-            let case_seed = root.next_u64();
-            let mut tape = Tape::random(case_seed).with_max_choices(config.max_choices);
-            if let Err(initial_msg) = prop(&mut tape) {
-                let shrunk =
-                    shrink_choices(tape.into_recorded(), config.max_shrink_steps, |candidate| {
-                        prop(candidate).is_err()
-                    });
-                let mut replay = Tape::replay(shrunk.clone());
-                let message = prop(&mut replay).err().unwrap_or(initial_msg);
-                return Err(Failure {
-                    seed: case_seed,
-                    choices: shrunk,
-                    cases_run: case + 1,
-                    message,
-                });
-            }
-        }
-        Ok(Pass {
-            cases_run: config.cases,
-            exhaustive: false,
-        })
+        run_cases(config, |tape| prop(tape).map(|()| true))
     }
 }
 
 /// Runs `scenario` once cleanly and once with each named fault point failing, returning the first
-/// invariant violation.
+/// invariant violation. A panic, such as from `assert!`, is one too.
+///
+/// It fails if `scenario` never reaches a point, for example because its name is misspelt.
 pub fn check_fault_points(
     seed: u64,
     points: &[&'static str],
     mut scenario: impl FnMut(&SimEnv) -> Result<(), String>,
 ) -> Result<Pass, Failure> {
     let baseline = SimEnv::seeded(seed);
-    if let Err(message) = scenario(&baseline) {
+    if let Err(message) = caught(|| scenario(&baseline)) {
         return Err(Failure {
             seed,
             choices: Vec::new(),
@@ -233,7 +265,13 @@ pub fn check_fault_points(
     for (idx, &point) in points.iter().enumerate() {
         let env = SimEnv::seeded(seed);
         env.fail_on(point);
-        if let Err(message) = scenario(&env) {
+        let result = caught(|| scenario(&env)).and_then(|()| {
+            if env.fault_hits(point) == 0 {
+                return Err("was never reached".to_owned());
+            }
+            Ok(())
+        });
+        if let Err(message) = result {
             return Err(Failure {
                 seed,
                 choices: vec![u64::try_from(idx).unwrap_or(u64::MAX)],
