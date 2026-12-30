@@ -1,0 +1,10 @@
+# Forbids ambient clock and filesystem calls outside explicit capability adapters.
+# Copy this into your own repository to enforce capability boundaries at lint time.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "use a `prova::Clock` capability instead" },
+    { path = "std::fs::read", reason = "use a `prova::Fs` capability instead" },
+    { path = "std::fs::write", reason = "use a `prova::Fs` capability instead" },
+    { path = "std::fs::remove_file", reason = "use a `prova::Fs` capability instead" },
+    { path = "std::fs::rename", reason = "use a `prova::Fs` capability instead" },
+    { path = "std::fs::read_dir", reason = "use a `prova::Fs` capability instead" },
+]

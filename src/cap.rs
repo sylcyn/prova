@@ -1,0 +1,371 @@
+//! Explicit capability traits (`Clock`, `Entropy`, `Fs`, `Faults`), production and simulated
+//! environments, and an optional thread-local `scoped` layer.
+//!
+//! Prefer passing capabilities explicitly in function signatures (`env: &(impl Clock + Fs)`). Use
+//! [`scoped::provide`] when threading a capability parameter through a call stack is impractical.
+
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::sim_fs::SimFs;
+use crate::tape::Rng64;
+
+/// Time source in Unix milliseconds.
+pub trait Clock {
+    /// Returns the current time in milliseconds since 1970-01-01T00:00:00Z.
+    fn now_ms(&self) -> u64;
+}
+
+/// Non-cryptographic source of randomness for IDs, jitter, and simulations.
+///
+/// For cryptographic keys or nonces, use the operating system CSPRNG directly.
+pub trait Entropy {
+    /// Produces a 64-bit random value.
+    fn next_u64(&self) -> u64;
+
+    /// Fills `dst` with random bytes.
+    fn fill_bytes(&self, dst: &mut [u8]) {
+        for chunk in dst.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+}
+
+/// Minimal filesystem capability for testable persistence and crash recovery.
+pub trait Fs {
+    /// Reads the entire file at `path`.
+    fn read(&self, path: &str) -> io::Result<Vec<u8>>;
+    /// Writes `bytes` to `path` (may be buffered until [`Self::sync_all`]).
+    fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Atomically replaces `path` with `bytes` and syncs it to durable storage.
+    fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Removes the file at `path`.
+    fn remove(&self, path: &str) -> io::Result<()>;
+    /// Returns `true` if `path` exists.
+    fn exists(&self, path: &str) -> bool;
+    /// Lists files under `dir` in deterministic sorted order.
+    fn list_dir(&self, dir: &str) -> io::Result<Vec<String>>;
+    /// Flushes buffered writes to durable storage.
+    fn sync_all(&self) -> io::Result<()>;
+}
+
+/// Named fault-injection points checked by code under test.
+pub trait Faults {
+    /// Returns `true` if the named fault point should trigger an error right now.
+    fn should_fail(&self, point: &'static str) -> bool;
+}
+
+/// Production environment backed directly by `std::time` and `std::fs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealEnv;
+
+impl Clock for RealEnv {
+    #[allow(clippy::disallowed_methods)]
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Entropy for RealEnv {
+    fn next_u64(&self) -> u64 {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    }
+}
+
+impl Fs for RealEnv {
+    #[allow(clippy::disallowed_methods)]
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+
+        let dest = Path::new(path);
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = format!("{path}.prova-tmp-{}", std::process::id());
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        let res = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn remove(&self, path: &str) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Path::new(path).exists()
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn list_dir(&self, dir: &str) -> io::Result<Vec<String>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if let Some(text) = entry.path().to_str() {
+                entries.push(text.to_owned());
+            }
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Faults for RealEnv {
+    fn should_fail(&self, _point: &'static str) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultRule {
+    Always,
+    OnHit(u64),
+}
+
+#[derive(Debug, Default)]
+struct FaultState {
+    rules: BTreeMap<&'static str, FaultRule>,
+    hits: BTreeMap<&'static str, u64>,
+}
+
+/// Deterministic, cheap-to-clone simulation environment implementing [`Clock`], [`Entropy`],
+/// [`Fs`], and [`Faults`].
+///
+/// Cloning shares the underlying clock, RNG, virtual filesystem, and fault table.
+#[derive(Debug, Clone)]
+pub struct SimEnv {
+    now_ms: Arc<AtomicU64>,
+    rng: Arc<Mutex<Rng64>>,
+    fs: SimFs,
+    faults: Arc<Mutex<FaultState>>,
+}
+
+impl SimEnv {
+    /// Creates a deterministic simulation starting at `t = 0` with the given RNG `seed`.
+    pub fn seeded(seed: u64) -> Self {
+        Self::at(0, seed)
+    }
+
+    /// Creates a deterministic simulation starting at `start_ms` with the given RNG `seed`.
+    pub fn at(start_ms: u64, seed: u64) -> Self {
+        Self {
+            now_ms: Arc::new(AtomicU64::new(start_ms)),
+            rng: Arc::new(Mutex::new(Rng64::seeded(seed))),
+            fs: SimFs::new(),
+            faults: Arc::new(Mutex::new(FaultState::default())),
+        }
+    }
+
+    /// Sets the simulated clock to `ms`.
+    pub fn set_time_ms(&self, ms: u64) {
+        self.now_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Advances the simulated clock by `delta_ms` (saturating at `u64::MAX`).
+    pub fn advance_ms(&self, delta_ms: u64) {
+        let _ = self
+            .now_ms
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                Some(now.saturating_add(delta_ms))
+            });
+    }
+
+    /// Returns a handle to the in-memory crash-simulating filesystem.
+    pub const fn fs(&self) -> &SimFs {
+        &self.fs
+    }
+
+    fn lock_faults(&self) -> MutexGuard<'_, FaultState> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Causes every check of `point` to fail until cleared.
+    pub fn fail_on(&self, point: &'static str) {
+        self.lock_faults().rules.insert(point, FaultRule::Always);
+    }
+
+    /// Causes only the `hit`-th check of `point` (0-based) to fail.
+    pub fn fail_on_hit(&self, point: &'static str, hit: u64) {
+        self.lock_faults()
+            .rules
+            .insert(point, FaultRule::OnHit(hit));
+    }
+
+    /// Clears all configured fault rules and hit counters.
+    pub fn clear_faults(&self) {
+        let mut state = self.lock_faults();
+        state.rules.clear();
+        state.hits.clear();
+    }
+
+    /// Returns how many times `point` has been checked so far.
+    pub fn fault_hits(&self, point: &'static str) -> u64 {
+        self.lock_faults().hits.get(point).copied().unwrap_or(0)
+    }
+}
+
+impl Clock for SimEnv {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::Relaxed)
+    }
+}
+
+impl Entropy for SimEnv {
+    fn next_u64(&self) -> u64 {
+        self.rng
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_u64()
+    }
+}
+
+impl Fs for SimEnv {
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.fs.read(path)
+    }
+
+    fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.fs.write(path, bytes)
+    }
+
+    fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.fs.write_atomic(path, bytes)
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.fs.remove(path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.fs.exists(path)
+    }
+
+    fn list_dir(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.fs.list_dir(dir)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.fs.sync_all()
+    }
+}
+
+impl Faults for SimEnv {
+    fn should_fail(&self, point: &'static str) -> bool {
+        let mut state = self.lock_faults();
+        let entry = state.hits.entry(point).or_insert(0);
+        let hit = *entry;
+        *entry = hit.saturating_add(1);
+        match state.rules.get(point).copied() {
+            Some(FaultRule::Always) => true,
+            Some(FaultRule::OnHit(target)) => hit == target,
+            None => false,
+        }
+    }
+}
+
+/// Optional thread-local capability scope (`provide`), falling back to [`RealEnv`] when no
+/// [`SimEnv`] is active on the current thread.
+pub mod scoped {
+    use std::cell::RefCell;
+
+    use super::{Clock, Entropy, Faults, Fs, RealEnv, SimEnv};
+
+    thread_local! {
+        static STACK: RefCell<Vec<SimEnv>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct PopGuard;
+
+    impl Drop for PopGuard {
+        fn drop(&mut self) {
+            STACK.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+
+    /// Runs `f` with `env` installed as the active capability environment on the current thread.
+    ///
+    /// Nested calls stack cleanly and restore the previous environment even if `f` panics.
+    pub fn provide<R>(env: SimEnv, f: impl FnOnce() -> R) -> R {
+        STACK.with(|stack| stack.borrow_mut().push(env));
+        let _guard = PopGuard;
+        f()
+    }
+
+    /// Returns a clone of the active [`SimEnv`] on this thread, if any.
+    pub fn current() -> Option<SimEnv> {
+        STACK.with(|stack| stack.borrow().last().cloned())
+    }
+
+    /// Reads the current time in milliseconds from the active [`SimEnv`], or [`RealEnv`].
+    pub fn now_ms() -> u64 {
+        current().map_or_else(|| RealEnv.now_ms(), |env| env.now_ms())
+    }
+
+    /// Checks a named fault point against the active [`SimEnv`], or returns `false`.
+    pub fn should_fail(point: &'static str) -> bool {
+        current().is_some_and(|env| env.should_fail(point))
+    }
+
+    /// Runs `f` with the active [`Fs`] capability (the scoped [`SimEnv`] or [`RealEnv`]).
+    pub fn with_fs<R>(f: impl FnOnce(&dyn Fs) -> R) -> R {
+        match current() {
+            Some(env) => f(&env),
+            None => f(&RealEnv),
+        }
+    }
+
+    /// Runs `f` with the active [`Entropy`] capability (the scoped [`SimEnv`] or [`RealEnv`]).
+    pub fn with_entropy<R>(f: impl FnOnce(&dyn Entropy) -> R) -> R {
+        match current() {
+            Some(env) => f(&env),
+            None => f(&RealEnv),
+        }
+    }
+}
