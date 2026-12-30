@@ -1,9 +1,9 @@
 [package]
 name = "prova"
 description = "Zero-dependency deterministic verification, capability injection, and state-space model checking for Rust."
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/sylcyn/prova"
 readme = "README.md"
