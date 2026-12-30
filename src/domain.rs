@@ -222,18 +222,56 @@ impl Checkable for String {
     }
 }
 
-impl<A: Checkable, B: Checkable> Checkable for (A, B) {
+/// Upper bound on cartesian-product sizes for automatic exhaustive tuple checking.
+const MAX_EXHAUSTIVE_PRODUCT: usize = 1_024;
+
+impl<A: Checkable + Clone, B: Checkable + Clone> Checkable for (A, B) {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
         Some((A::from_tape(tape)?, B::from_tape(tape)?))
     }
+
+    fn exhaustive() -> Option<Vec<Self>> {
+        let xs = A::exhaustive()?;
+        let ys = B::exhaustive()?;
+        let total = xs.len().checked_mul(ys.len())?;
+        if total > MAX_EXHAUSTIVE_PRODUCT {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        for x in &xs {
+            for y in &ys {
+                out.push((x.clone(), y.clone()));
+            }
+        }
+        Some(out)
+    }
 }
 
-impl<A: Checkable, B: Checkable, C: Checkable> Checkable for (A, B, C) {
+impl<A: Checkable + Clone, B: Checkable + Clone, C: Checkable + Clone> Checkable for (A, B, C) {
     fn from_tape(tape: &mut Tape) -> Option<Self> {
         Some((
             A::from_tape(tape)?,
             B::from_tape(tape)?,
             C::from_tape(tape)?,
         ))
+    }
+
+    fn exhaustive() -> Option<Vec<Self>> {
+        let xs = A::exhaustive()?;
+        let ys = B::exhaustive()?;
+        let zs = C::exhaustive()?;
+        let total = xs.len().checked_mul(ys.len())?.checked_mul(zs.len())?;
+        if total > MAX_EXHAUSTIVE_PRODUCT {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        for x in &xs {
+            for y in &ys {
+                for z in &zs {
+                    out.push((x.clone(), y.clone(), z.clone()));
+                }
+            }
+        }
+        Some(out)
     }
 }

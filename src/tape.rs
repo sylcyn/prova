@@ -42,6 +42,36 @@ impl Rng64 {
         }
     }
 
+    /// Produces a value in `0..=max`, biasing large spans toward common boundary values (`0`, `1`,
+    /// `2`, midpoint, `max - 1`, `max`, and 32/64-bit signed/unsigned edges) roughly 1 in 8 draws.
+    fn draw_biased(&mut self, max: u64) -> u64 {
+        if max < 16 || (self.next_u64() & 7) != 0 {
+            return self.range_inclusive(max);
+        }
+        let mut edges = [0u64; 11];
+        let mut count = 0usize;
+        let mut push = |v: u64| {
+            if v <= max && !edges[..count].contains(&v) {
+                edges[count] = v;
+                count += 1;
+            }
+        };
+        push(0);
+        push(1);
+        push(2);
+        push(max / 2);
+        push((max / 2).saturating_add(1));
+        push(max - 1);
+        push(max);
+        push(u64::from(u32::MAX));
+        push(u64::from(i32::MAX.cast_unsigned()));
+        push(i64::MAX.cast_unsigned());
+        push(i64::MAX.cast_unsigned().saturating_add(1));
+
+        let idx = usize::try_from(self.range_inclusive((count - 1) as u64)).unwrap_or(0);
+        edges[idx]
+    }
+
     /// Fills `dst` with deterministic pseudorandom bytes.
     pub fn fill_bytes(&mut self, dst: &mut [u8]) {
         for chunk in dst.chunks_mut(8) {
@@ -117,7 +147,7 @@ impl Tape {
             return None;
         }
         let value = match &mut self.source {
-            Source::Random(rng) => rng.range_inclusive(max),
+            Source::Random(rng) => rng.draw_biased(max),
             Source::Replay { choices, cursor } => {
                 let raw = *choices.get(*cursor)?;
                 *cursor += 1;

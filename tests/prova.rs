@@ -44,6 +44,48 @@ fn small_domains_are_checked_exhaustively() -> Result<(), String> {
         check(Config::default(), |_r: Result<bool, Color>| Ok(())).map_err(|e| e.to_string())?;
     assert!(pass.exhaustive);
     assert_eq!(pass.cases_run, 5);
+
+    let pass =
+        check(Config::default(), |_pair: (Color, bool)| Ok(())).map_err(|e| e.to_string())?;
+    assert!(pass.exhaustive);
+    assert_eq!(pass.cases_run, 6);
+
+    let pass = check(Config::default(), |_triple: (bool, bool, bool)| Ok(()))
+        .map_err(|e| e.to_string())?;
+    assert!(pass.exhaustive);
+    assert_eq!(pass.cases_run, 8);
+
+    // Larger tuple products exceed the exhaustive cap and fall back cleanly to sampling.
+    let pass =
+        check(Config::default().cases(25), |_pair: (u8, u8)| Ok(())).map_err(|e| e.to_string())?;
+    assert!(!pass.exhaustive);
+    assert_eq!(pass.cases_run, 25);
+    Ok(())
+}
+
+#[test]
+fn boundary_bias_catches_extreme_integer_edge_cases() -> Result<(), String> {
+    let overflow = check(Config::default().cases(250).seed(1), |n: u64| {
+        ensure!(n != u64::MAX, "hit u64::MAX");
+        Ok(())
+    });
+    assert!(overflow.is_err());
+
+    let signed_edge = check(Config::default().cases(250).seed(1), |n: i64| {
+        ensure!(n != i64::MIN, "hit i64::MIN");
+        Ok(())
+    });
+    assert!(signed_edge.is_err());
+
+    let sqlite_boundary = check(Config::default().cases(250).seed(1), |n: u64| {
+        ensure!(i64::try_from(n).is_ok(), "exceeded i64::MAX");
+        Ok(())
+    });
+    let failure = sqlite_boundary
+        .err()
+        .ok_or_else(|| "expected i64::MAX + 1 failure".to_owned())?;
+    // Shrinks all the way down to the exact boundary value i64::MAX + 1.
+    assert_eq!(failure.choices, vec![i64::MAX.cast_unsigned() + 1]);
     Ok(())
 }
 
