@@ -35,6 +35,20 @@ impl Disk {
     fn get(&self, path: &str) -> Option<&Vec<u8>> {
         self.data.get(self.names.get(path)?)
     }
+
+    /// Gives each name a file of its own. After a crash, a renamed file can be there under both names, but
+    /// a change to one must not show up in the other.
+    fn split(&mut self, next: &mut u64) {
+        let mut seen = BTreeSet::new();
+        for file in self.names.values_mut() {
+            if !seen.insert(*file) {
+                *next += 1;
+                let bytes = self.data.get(file).cloned().unwrap_or_default();
+                self.data.insert(*next, bytes);
+                *file = *next;
+            }
+        }
+    }
 }
 
 /// A change that a crash can undo.
@@ -123,8 +137,11 @@ impl FsState {
                 Change::Data(data, bytes, name) => {
                     Some(Change::Data(data, bytes, name.filter(|name| name != path)))
                 }
-                Change::Rename(from, to, _) if to == path => {
-                    (from != path).then_some(Change::Remove(from))
+                // Also an earlier rename of the same file, which could otherwise take it away again.
+                Change::Rename(from, to, moved)
+                    if from != path && (to == path || Some(moved) == file) =>
+                {
+                    Some(Change::Remove(from))
                 }
                 Change::Rename(from, to, file) if from == path => Some(Change::Create(to, file)),
                 other => Some(other),
@@ -231,8 +248,9 @@ impl SimFs {
 
     /// Renames `from` to `to` in the volatile buffer (replacing `to` if present).
     ///
-    /// The rename becomes durable once both names are synced with [`Self::sync_file`]. If `from` was
-    /// already synced, [`Self::crash_with_tape`] leaves it whole, under one of the two names.
+    /// The rename becomes durable once both names are synced with [`Self::sync_file`]. Sync the new one
+    /// first: after syncing only the old one, a crash can leave neither. Until then, a file that was synced
+    /// before the rename is left whole under one of the two names, unless something else took that name.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.lock();
         state.check_fault("rename")?;
@@ -264,7 +282,8 @@ impl SimFs {
     /// Returns `true` if `path` exists in the live view, as a file or a directory.
     pub fn exists(&self, path: &str) -> bool {
         let (key, state) = (normalize(path), self.lock());
-        state.live.names.contains_key(&key) || state.dirs.contains(&key)
+        let root = key.is_empty() && !path.is_empty();
+        root || state.live.names.contains_key(&key) || state.dirs.contains(&key)
     }
 
     /// Lists the files directly in `dir`, without those in directories below it, in sorted order.
@@ -301,7 +320,9 @@ impl SimFs {
     /// Simulates a clean abrupt power loss: discards all un-synced changes and restores durable
     /// state.
     pub fn crash(&self) {
-        let mut state = self.lock();
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        state.durable.split(&mut state.next);
         state.live = state.durable.clone();
         state.pending.clear();
     }
@@ -348,6 +369,7 @@ impl SimFs {
         for file in names.values() {
             data.entry(*file).or_default();
         }
+        disk.split(&mut state.next);
         state.live = disk.clone();
         state.durable = disk;
     }

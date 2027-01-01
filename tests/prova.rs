@@ -676,6 +676,58 @@ impl Model for PanickingCounter {
 }
 
 #[test]
+fn a_check_while_a_panic_unwinds_does_not_hide_its_place() {
+    struct Checks;
+    impl Drop for Checks {
+        fn drop(&mut self) {
+            drop(check(Config::default(), |_: bool| Ok(())));
+        }
+    }
+    let result = check_tape(Config::default(), |tape| {
+        let _checks = Checks;
+        assert!(tape.recorded().len() > 1, "boom");
+        Ok(())
+    });
+    let message = result.map_or_else(|failure| failure.message, |_| String::new());
+    assert!(message.starts_with("panicked at "), "{message}");
+}
+
+/// A set that forgets 7, with what it contains in the message.
+struct Forgetful;
+
+impl Stateful for Forgetful {
+    type Sut = Vec<u64>;
+    type Reference = Vec<u64>;
+    type Action = u64;
+
+    fn init(&self) -> Result<(Vec<u64>, Vec<u64>), String> {
+        Ok((vec![], vec![]))
+    }
+
+    fn draw_action(&self, _: &Vec<u64>, tape: &mut Tape) -> Option<u64> {
+        tape.draw_u64(9)
+    }
+
+    fn step(&self, sut: &mut Vec<u64>, all: &mut Vec<u64>, action: &u64) -> Result<(), String> {
+        all.push(*action);
+        if *action != 7 {
+            sut.push(*action);
+        }
+        ensure!(sut == all, "got {sut:?}, expected {all:?}");
+        Ok(())
+    }
+}
+
+#[test]
+fn values_in_a_message_do_not_stop_shrinking() {
+    for seed in 0..50 {
+        let result = check_stateful(Config::default().seed(seed), 30, &Forgetful);
+        let actions = result.map_or_else(|failure| failure.actions, |_| vec![]);
+        assert_eq!(actions, [7], "seed {seed}");
+    }
+}
+
+#[test]
 fn a_panic_keeps_the_actions_that_led_to_it() -> Result<(), String> {
     let failure = check_stateful(Config::default(), 20, &PanickingCounter)
         .err()
@@ -792,6 +844,18 @@ fn a_crash_can_leave_whatever_a_disk_can() {
     let old = |bytes: Option<&[u8]>| vec![bytes.map(<[u8]>::to_vec), Some(b"y".to_vec())];
     assert_eq!(halfway, BTreeSet::from([old(None), old(Some(b"x"))]));
 
+    // Also if it had another name in between.
+    let chain = after_crash(&["a", "b", "c"], |fs| {
+        fs.write("a", b"x")?;
+        fs.rename("a", "b")?;
+        fs.rename("b", "c")?;
+        fs.sync_file("c")
+    });
+    assert!(
+        chain.iter().all(|state| state[2].as_deref() == Some(b"x")),
+        "{chain:?}"
+    );
+
     // Whatever was synced stays.
     let synced = after_crash(&["a", "b"], |fs| {
         fs.write("tmp", b"x")?;
@@ -803,6 +867,31 @@ fn a_crash_can_leave_whatever_a_disk_can() {
     });
     let all = vec![Some(b"x".to_vec()), Some(b"z".to_vec())];
     assert_eq!(synced, BTreeSet::from([all]));
+}
+
+#[test]
+fn both_names_left_by_a_crash_are_files_of_their_own() -> std::io::Result<()> {
+    let halfway = || {
+        let env = SimEnv::seeded(1);
+        env.write_atomic("tmp", b"good")?;
+        env.rename("tmp", "final")?;
+        env.sync_file("final")?;
+        Ok::<_, std::io::Error>(env)
+    };
+    for torn in [false, true] {
+        let env = halfway()?;
+        if torn {
+            env.fs().crash_with_tape(&mut Tape::replay(vec![0]));
+        } else {
+            env.fs().crash();
+        }
+        env.write("tmp", b"zz")?;
+        assert_eq!(env.read("final")?, b"good");
+        env.rename("tmp", "bad")?;
+        env.fs().crash_with_tape(&mut Tape::replay(vec![2, 1]));
+        assert_eq!(env.read("final")?, b"good");
+    }
+    Ok(())
 }
 
 #[test]

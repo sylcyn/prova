@@ -104,9 +104,19 @@ fn sync_path(path: &Path) -> io::Result<()> {
 
 /// What [`RealEnv`] has changed and not synced yet, for [`Fs::sync_all`]. Locked during a sync, so that
 /// nobody else reports success before it is done.
-fn unsynced() -> MutexGuard<'static, BTreeSet<PathBuf>> {
-    static PATHS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    PATHS.lock().unwrap_or_else(PoisonError::into_inner)
+fn unsynced() -> MutexGuard<'static, Unsynced> {
+    static UNSYNCED: Mutex<Unsynced> = Mutex::new(Unsynced {
+        paths: BTreeSet::new(),
+        failed: None,
+    });
+    UNSYNCED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Unsynced {
+    paths: BTreeSet<PathBuf>,
+    /// An error that nobody has heard of yet. The system may report it only once, and a second sync then
+    /// succeeds although the data is lost.
+    failed: Option<io::Error>,
 }
 
 /// How many names to remember before syncing them, for a program that never does.
@@ -115,13 +125,31 @@ const MAX_UNSYNCED: usize = 10_000;
 /// Notes a change. Comes after it, or a sync in between would forget it.
 fn note(path: &str) -> io::Result<()> {
     let path = std::path::absolute(path)?;
-    let mut paths = unsynced();
-    paths.insert(path);
-    if paths.len() > MAX_UNSYNCED {
-        // What fails stays in the list, so `sync_all` still reports it.
-        drop(sync_each(&mut paths, sync_path));
-    }
+    unsynced().add(path);
     Ok(())
+}
+
+impl Unsynced {
+    fn add(&mut self, path: PathBuf) {
+        self.paths.insert(path);
+        if self.paths.len() > MAX_UNSYNCED {
+            let result = sync_each(&mut self.paths, sync_path);
+            self.failed = self.failed.take().or(result.err());
+        }
+    }
+
+    /// Notes a rename. What was changed in a directory is now below its new name.
+    fn moved(&mut self, from: PathBuf, to: PathBuf) {
+        let inside = |path: &PathBuf| path.starts_with(&from) && *path != from;
+        let below: Vec<_> = self.paths.extract_if(.., |path| inside(path)).collect();
+        for path in below {
+            if let Ok(rest) = path.strip_prefix(&from) {
+                self.add(to.join(rest));
+            }
+        }
+        self.add(from);
+        self.add(to);
+    }
 }
 
 /// Syncs all `paths` and keeps those that fail. Returns the first error.
@@ -266,9 +294,12 @@ impl Fs for RealEnv {
         // As in the simulation, but a missing file is an error before anything is created.
         std::fs::symlink_metadata(from)?;
         create_parents(Path::new(to))?;
+        let (old, new) = (std::path::absolute(from)?, std::path::absolute(to)?);
+        // A sync between these two would miss what is in a renamed directory.
+        let mut unsynced = unsynced();
         std::fs::rename(from, to)?;
-        note(from)?;
-        note(to)
+        unsynced.moved(old, new);
+        Ok(())
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -300,14 +331,16 @@ impl Fs for RealEnv {
 
     fn sync_file(&self, path: &str) -> io::Result<()> {
         let path = std::path::absolute(path)?;
-        let mut paths = unsynced();
+        let mut unsynced = unsynced();
         sync_path(&path)?;
-        paths.remove(&path);
+        unsynced.paths.remove(&path);
         Ok(())
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        sync_each(&mut unsynced(), sync_path)
+        let mut unsynced = unsynced();
+        let result = sync_each(&mut unsynced.paths, sync_path);
+        unsynced.failed.take().map_or(result, Err)
     }
 }
 
@@ -561,7 +594,7 @@ mod tests {
         // A run that failed may have left it behind.
         drop(std::fs::remove_dir_all(&dir));
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let noted = || unsynced().len();
+        let noted = || unsynced().paths.len();
         RealEnv.write(&path("a"), b"a")?;
         RealEnv.write(&path("b"), b"b")?;
         RealEnv.rename(&path("b"), &path("c"))?;
@@ -598,8 +631,25 @@ mod tests {
         assert!(sync_each(&mut paths, fail).is_err());
         assert_eq!(paths, BTreeSet::from([PathBuf::from("b")]));
 
+        // What is in a renamed directory is still synced.
+        RealEnv.write(&path("old/deep/a"), b"a")?;
+        RealEnv.sync_all()?;
+        RealEnv.write(&path("old/deep/a"), b"b")?;
+        RealEnv.rename(&path("old"), &path("new"))?;
+        let inside = std::path::absolute(path("new/deep/a"))?;
+        assert!(unsynced().paths.contains(&inside));
+        assert_eq!(noted(), 3);
+        RealEnv.sync_all()?;
+
+        // An error that came up in between is reported once.
+        unsynced().failed = Some(io::Error::other("no space"));
+        assert!(RealEnv.sync_all().is_err());
+        RealEnv.sync_all()?;
+
         // The list does not grow for ever.
-        unsynced().extend((0..MAX_UNSYNCED).map(|n| dir.join(format!("gone/{n}"))));
+        unsynced()
+            .paths
+            .extend((0..MAX_UNSYNCED).map(|n| dir.join(format!("gone/{n}"))));
         RealEnv.write(&path("a"), b"c")?;
         assert_eq!(noted(), 0);
         std::fs::remove_dir_all(&dir)

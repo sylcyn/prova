@@ -233,10 +233,14 @@ impl Tape {
     /// that fails because its tape is too short would hide the failure that is being shrunk.
     #[cfg(not(kani))]
     pub(crate) fn still_fails(&self, first: &str, now: &str) -> bool {
-        // The same place for a panic, and otherwise the same words, whatever numbers are in them.
+        // The same place for a panic, and otherwise the same words before the first value.
+        let value = |c: char| c.is_ascii_digit() || "\"'[{(-:".contains(c);
         let kind = |message: &str| match message.split_once(": ") {
             Some((place, _)) if place.starts_with("panicked at ") => place.to_owned(),
-            _ => message.replace(|c: char| c.is_ascii_digit(), ""),
+            _ => match message.split(value).next() {
+                Some(words) if !words.trim().is_empty() => words.to_owned(),
+                _ => message.replace(|c: char| c.is_ascii_digit(), ""),
+            },
         };
         !self.ran_out || kind(first) == kind(now)
     }

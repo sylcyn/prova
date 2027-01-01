@@ -36,20 +36,21 @@ pub fn caught<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
             }));
         });
     }
-    TEXT.set(None);
-    if DEPTH.get() == 0 {
-        // Left over from a panic that the last case caught itself.
-        TEXT.take();
-    }
+    // Of a panic that is going on around this call, if it comes from a `Drop`.
+    let outer = TEXT.take();
     DEPTH.set(DEPTH.get() + 1);
     let result = catch_unwind(AssertUnwindSafe(f));
     DEPTH.set(DEPTH.get() - 1);
+    let own = TEXT.take();
+    if std::thread::panicking() {
+        TEXT.set(outer);
+    }
     result.unwrap_or_else(|payload| {
         // Without a place, if someone else has replaced the hook.
         let text = payload.downcast_ref::<&str>().copied();
         let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
         let text = text.map_or_else(|| "panicked".to_owned(), |text| format!("panicked: {text}"));
-        Err(TEXT.take().unwrap_or(text))
+        Err(own.unwrap_or(text))
     })
 }
 
